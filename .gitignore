@@ -1,0 +1,28 @@
+# Build outputs
+build/
+bin/ChessOverlay.exe
+bin/ChessOverlay.pdb
+bin/stockfish.exe
+bin/configs/
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.a
+
+# Local configs & IDE state
+.vs/
+.vscode/
+.idea/
+CMakeUserPresets.json
+compile_commands.json
+*.ini
+*.log
+
+# OS clutter
+Thumbs.db
+Desktop.ini
+.DS_Store
