@@ -55,6 +55,8 @@ bool ConfigManager::saveToFile(const std::string& path, const OverlayConfig& cfg
     out << "antiObs=" << (cfg.antiObs ? 1 : 0) << "\n";
     out << "showArrows=" << (cfg.showArrows ? 1 : 0) << "\n";
     out << "showEvalBar=" << (cfg.showEvalBar ? 1 : 0) << "\n";
+    out << "showThreat=" << (cfg.showThreat ? 1 : 0) << "\n";
+    out << "showMoveBadge=" << (cfg.showMoveBadge ? 1 : 0) << "\n";
     out << "showBoardBounds=" << (cfg.showBoardBounds ? 1 : 0) << "\n";
     out << "snapManualSelection=" << (cfg.snapManualSelection ? 1 : 0) << "\n";
     out << "myColor=" << cfg.myColor << "\n";
@@ -90,6 +92,8 @@ bool ConfigManager::loadFromFile(const std::string& path, OverlayConfig& cfg) co
             else if (key == "antiObs") cfg.antiObs = (std::stoi(val) != 0);
             else if (key == "showArrows") cfg.showArrows = (std::stoi(val) != 0);
             else if (key == "showEvalBar") cfg.showEvalBar = (std::stoi(val) != 0);
+            else if (key == "showThreat") cfg.showThreat = (std::stoi(val) != 0);
+            else if (key == "showMoveBadge") cfg.showMoveBadge = (std::stoi(val) != 0);
             else if (key == "showBoardBounds") cfg.showBoardBounds = (std::stoi(val) != 0);
             else if (key == "snapManualSelection") cfg.snapManualSelection = (std::stoi(val) != 0);
             else if (key == "myColor") cfg.myColor = std::clamp(std::stoi(val), 0, 3);

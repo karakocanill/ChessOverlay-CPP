@@ -64,7 +64,7 @@ bool StockfishUCI::startLocked(const std::string& exePath) {
         nullptr,
         nullptr,
         TRUE,
-        CREATE_NO_WINDOW,
+        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, // The browser and the overlay must stay smooth
         nullptr,
         nullptr,
         &si,
@@ -90,8 +90,12 @@ bool StockfishUCI::startLocked(const std::string& exePath) {
         std::lock_guard<std::mutex> lock(mutex_);
         uciOk_ = false;
         readyOk_ = false;
-        pendingClear_ = false;
+        openSearches_.clear();
         current_ = AnalysisResult{};
+        background_ = AnalysisResult{};
+        appliedCfg_ = EngineConfig{};
+        ++revision_;
+        cache_.clear();
     }
 
     stopRequested_ = false;
@@ -210,14 +214,30 @@ void StockfishUCI::setOption(const std::string& name, const std::string& value) 
 
 bool StockfishUCI::sendStopAndSync() {
     if (!running_) return false;
+    {
+        // The bestmove triggered by this stop belongs to an interrupted search.
+        std::lock_guard<std::mutex> lock(mutex_);
+        current_.searching = false;
+        background_.searching = false;
+        ++revision_;
+        if (openSearches_.empty()) return true;
+    }
     sendCommand("stop");
     return waitReady(500);
 }
 
 void StockfishUCI::applyConfigLocked(const EngineConfig& cfg) {
+    // Re-sending "Hash" makes the engine reallocate and wipe all of it, which froze the menu for
+    // about 0.2 s per slider step. Only what really changed is sent.
+    if (cfg == appliedCfg_) return;
+    const EngineConfig old = appliedCfg_;
     sendStopAndSync();
-    setOption("Threads", std::to_string(cfg.threads));
-    setOption("Hash", std::to_string(cfg.hashMB));
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cache_.clear();
+    }
+    if (!old.valid || old.threads != cfg.threads) setOption("Threads", std::to_string(cfg.threads));
+    if (!old.valid || old.hashMB != cfg.hashMB) setOption("Hash", std::to_string(cfg.hashMB));
     setOption("MultiPV", std::to_string(cfg.multiPV));
     setOption("Move Overhead", std::to_string(cfg.moveOverheadMs));
     setOption("UCI_ShowWDL", "true");
@@ -229,6 +249,7 @@ void StockfishUCI::applyConfigLocked(const EngineConfig& cfg) {
         setOption("Skill Level", std::to_string(cfg.skillLevel));
     }
     waitReady(3000);
+    appliedCfg_ = cfg;
 }
 
 void StockfishUCI::configure(int threads, int hashMB, bool limitStrength, int elo, int skillLevel, int multiPV, int moveOverheadMs) {
@@ -246,87 +267,110 @@ void StockfishUCI::configure(int threads, int hashMB, bool limitStrength, int el
     applyConfigLocked(savedCfg_);
 }
 
-void StockfishUCI::configureByElo(int elo, int multiPV) {
-    elo = std::clamp(elo, 0, 3000);
-    int hwThreads = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-    int optThreads = std::clamp(hwThreads - 4, 4, 16);
-    if (hwThreads <= 4) optThreads = hwThreads;
+int StockfishUCI::recommendedThreads() {
+    int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    // Half the machine at most: in a 300 ms search more threads add no depth but make the browser stutter.
+    return std::clamp(hw / 2, 1, 8);
+}
 
-    bool limitStrength = false;
-    int uciElo = 2200;
-    int skill = 20;
-
-    if (elo >= 3000) {
-        limitStrength = false;
-        skill = 20;
-    } else if (elo >= 1350) {
-        limitStrength = true;
-        uciElo = elo;
-        skill = 20;
-    } else {
-        limitStrength = false;
-        skill = std::clamp(elo / 220, 0, 5);
+std::string StockfishUCI::positionKey(const std::string& fen) {
+    size_t pos = 0;
+    for (int field = 0; field < 4; ++field) {
+        pos = fen.find(' ', pos);
+        if (pos == std::string::npos) return fen;
+        ++pos;
     }
-
-    configure(optThreads, 1024, limitStrength, uciElo, skill, multiPV, 10);
-}
-
-int StockfishUCI::recommendedDepthForElo(int elo) {
-    if (elo < 600) return 5;
-    if (elo < 1000) return 8;
-    if (elo < 1350) return 11;
-    return 18;
-}
-
-int StockfishUCI::recommendedMoveTimeMs(int elo, int arrowCount) {
-    if (elo < 1350) return 0; // Use shallow depth target for weak Elo
-    return (arrowCount <= 4) ? 450 : 650;
+    return fen.substr(0, pos - 1);
 }
 
 void StockfishUCI::clearHash() {
     std::lock_guard<std::mutex> cmdLock(cmdMutex_);
     if (!ensureRunningLocked()) return;
     sendStopAndSync();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        cache_.clear();
+    }
     setOption("Clear Hash", "");
     waitReady(3000);
 }
 
-void StockfishUCI::analyzeFen(const std::string& fen, int depth, int moveTimeMs, bool infinite) {
+void StockfishUCI::analyzeFen(const std::string& fen, int depth, int moveTimeMs, bool infinite, bool useCache) {
     std::lock_guard<std::mutex> cmdLock(cmdMutex_);
     if (fen.empty() || !ensureRunningLocked()) return;
-
-    char side = 'w';
-    {
-        std::istringstream iss(fen);
-        std::string placement, stm;
-        if (iss >> placement >> stm && !stm.empty()) {
-            side = (stm[0] == 'b') ? 'b' : 'w';
-        }
-    }
 
     sendStopAndSync();
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        ++searchGen_;
-        bool sameFen = (current_.fen == fen);
-        current_.fen = fen;
-        current_.sideToMove = side;
-        current_.maxDepth = 0;
-        current_.maxSelDepth = 0;
-        current_.nps = 0;
-        current_.nodes = 0;
-        current_.hashFull = 0;
-        current_.searching = true;
-        current_.bestMove.clear();
-        if (!sameFen) {
-            current_.lines.clear();
+        cacheCurrent_ = useCache;
+        if (useCache) {
+            auto hit = cache_.find(positionKey(fen));
+            if (hit != cache_.end()) {
+                current_ = hit->second;
+                current_.fen = fen; // Move counters may differ
+                current_.searchId = ++searchGen_;
+                ++revision_;
+                return;
+            }
         }
-        pendingClear_ = true;
-        stagedDepth_ = 0;
-        stagedLines_.clear();
+        beginSearchLocked(current_, fen);
+        ++revision_;
     }
+    sendGo(fen, depth, moveTimeMs, infinite);
+}
 
+void StockfishUCI::beginSearchLocked(AnalysisResult& target, const std::string& fen) {
+    std::vector<PvLine> keep;
+    if (target.fen == fen) keep = std::move(target.lines); // Shown until the new search has something better
+    target = AnalysisResult{};
+    target.lines = std::move(keep);
+    target.fen = fen;
+    const size_t sp = fen.find(' ');
+    target.sideToMove = (sp != std::string::npos && fen.compare(sp + 1, 1, "b") == 0) ? 'b' : 'w';
+    target.searching = true;
+    target.searchId = ++searchGen_;
+    stagedDepth_ = 0;
+    stagedLines_.clear();
+    openSearches_.push_back(target.searchId);
+}
+
+bool StockfishUCI::analyzeBackground(const std::string& fen, int moveTimeMs) {
+    std::lock_guard<std::mutex> cmdLock(cmdMutex_);
+    if (!running_) return false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!openSearches_.empty()) return false;
+        if (cache_.count(positionKey(fen))) return true;
+        background_ = AnalysisResult{};
+        beginSearchLocked(background_, fen);
+    }
+    sendGo(fen, 0, moveTimeMs, false);
+    return true;
+}
+
+bool StockfishUCI::cachedResult(const std::string& fen, AnalysisResult& out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto hit = cache_.find(positionKey(fen));
+    if (hit == cache_.end()) return false;
+    out = hit->second;
+    return true;
+}
+
+bool StockfishUCI::covers(const std::string& fen) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return current_.fen == fen && (current_.searching || current_.complete);
+}
+
+AnalysisResult* StockfishUCI::liveTargetLocked() {
+    if (openSearches_.empty()) return nullptr;
+    const uint64_t id = openSearches_.front();
+    if (id == current_.searchId) return &current_;
+    if (id == background_.searchId) return &background_;
+    return nullptr;
+}
+
+void StockfishUCI::sendGo(const std::string& fen, int depth, int moveTimeMs, bool infinite) {
     sendCommand("position fen " + fen);
     if (infinite) {
         sendCommand("go infinite");
@@ -344,6 +388,8 @@ void StockfishUCI::stop() {
     sendCommand("stop");
     std::lock_guard<std::mutex> lock(mutex_);
     current_.searching = false;
+    background_.searching = false;
+    ++revision_;
 }
 
 AnalysisResult StockfishUCI::getResult() const {
@@ -398,7 +444,7 @@ void StockfishUCI::parseLine(const std::string& line) {
     std::string token;
     iss >> token;
 
-    auto commitStagedLocked = [&]() {
+    auto commitStagedLocked = [&](AnalysisResult& target) {
         if (stagedLines_.empty()) return;
         std::sort(stagedLines_.begin(), stagedLines_.end(),
             [](const PvLine& a, const PvLine& b) { return a.rank < b.rank; });
@@ -419,35 +465,45 @@ void StockfishUCI::parseLine(const std::string& line) {
         for (size_t i = 0; i < dedup.size(); ++i) {
             dedup[i].rank = static_cast<int>(i + 1);
         }
-        current_.lines = std::move(dedup);
-        pendingClear_ = false;
+        target.lines = std::move(dedup);
     };
 
     if (token == "bestmove") {
         std::string bm;
         iss >> bm;
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!stagedLines_.empty() && (stagedDepth_ >= current_.maxDepth || current_.lines.empty())) {
-            commitStagedLocked();
+        AnalysisResult* target = liveTargetLocked();
+        if (!openSearches_.empty()) openSearches_.pop_front();
+        if (!target) return; // End of an abandoned search: must not touch the result shown now
+        AnalysisResult& current = *target;
+        // When time runs out mid-iteration only some MultiPV lines reached the new depth.
+        // Keep the last full set instead of replacing it with that fragment.
+        if (stagedLines_.size() >= current.lines.size() && !stagedLines_.empty()) {
+            commitStagedLocked(current);
         }
         if ((savedCfg_.limitStrength || savedCfg_.skillLevel < 20) &&
-            !bm.empty() && bm != "(none)" && !current_.lines.empty()) {
-            auto it = std::find_if(current_.lines.begin(), current_.lines.end(),
+            !bm.empty() && bm != "(none)" && !current.lines.empty()) {
+            auto it = std::find_if(current.lines.begin(), current.lines.end(),
                 [&](const PvLine& l) { return l.uciMove == bm; });
-            if (it != current_.lines.end() && it != current_.lines.begin()) {
+            if (it != current.lines.end() && it != current.lines.begin()) {
                 PvLine chosen = *it;
-                current_.lines.erase(it);
-                current_.lines.insert(current_.lines.begin(), std::move(chosen));
-                for (size_t i = 0; i < current_.lines.size(); ++i) {
-                    current_.lines[i].rank = static_cast<int>(i + 1);
+                current.lines.erase(it);
+                current.lines.insert(current.lines.begin(), std::move(chosen));
+                for (size_t i = 0; i < current.lines.size(); ++i) {
+                    current.lines[i].rank = static_cast<int>(i + 1);
                 }
             }
         }
         stagedLines_.clear();
         stagedDepth_ = 0;
-        pendingClear_ = false;
-        current_.bestMove = bm;
-        current_.searching = false;
+        current.bestMove = bm;
+        current.complete = current.searching;
+        current.searching = false;
+        ++revision_;
+        if (current.complete && (cacheCurrent_ || target == &background_) && !current.lines.empty()) {
+            if (cache_.size() >= 1024) cache_.clear();
+            cache_[positionKey(current.fen)] = current;
+        }
         return;
     }
 
@@ -521,23 +577,24 @@ void StockfishUCI::parseLine(const std::string& line) {
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!current_.searching) {
-        return;
+    AnalysisResult* target = liveTargetLocked();
+    if (!target || !target->searching) return;
+    AnalysisResult& current = *target;
+    ++revision_;
+    if (pvLine.depth > current.maxDepth) {
+        current.maxDepth = pvLine.depth;
     }
-    if (pvLine.depth > current_.maxDepth) {
-        current_.maxDepth = pvLine.depth;
-    }
-    if (pvLine.selDepth > current_.maxSelDepth) {
-        current_.maxSelDepth = pvLine.selDepth;
+    if (pvLine.selDepth > current.maxSelDepth) {
+        current.maxSelDepth = pvLine.selDepth;
     }
     if (pvLine.nps > 0) {
-        current_.nps = pvLine.nps;
+        current.nps = pvLine.nps;
     }
-    if (pvLine.nodes > current_.nodes) {
-        current_.nodes = pvLine.nodes;
+    if (pvLine.nodes > current.nodes) {
+        current.nodes = pvLine.nodes;
     }
     if (pvLine.hashFull > 0) {
-        current_.hashFull = pvLine.hashFull;
+        current.hashFull = pvLine.hashFull;
     }
 
     auto upsertLine = [](std::vector<PvLine>& vec, const PvLine& line) {
@@ -558,7 +615,7 @@ void StockfishUCI::parseLine(const std::string& line) {
     }
     if (pvLine.depth > stagedDepth_) {
         if (!stagedLines_.empty() && (stagedDepth_ >= 5 || stagedLines_.front().isMate)) {
-            commitStagedLocked();
+            commitStagedLocked(current);
         }
         stagedDepth_ = pvLine.depth;
         stagedLines_.clear();
@@ -568,6 +625,6 @@ void StockfishUCI::parseLine(const std::string& line) {
 
     if (static_cast<int>(stagedLines_.size()) >= savedCfg_.multiPV &&
         (stagedDepth_ >= 5 || stagedLines_.front().isMate)) {
-        commitStagedLocked();
+        commitStagedLocked(current);
     }
 }

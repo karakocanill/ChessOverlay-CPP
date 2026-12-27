@@ -1,4 +1,5 @@
 #include "overlay/fun_games.h"
+#include "overlay/ui_kit.h"
 
 #include "imgui.h"
 
@@ -6,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace {
 
@@ -35,22 +37,9 @@ FunGamesPanel::FunGamesPanel() {
 }
 
 void FunGamesPanel::render(float dt, float dpiScale, float panelW) {
-    const char* titles[3] = {"Solucan (Snake)", "Wordle (4 Harf)", "Sonsuz Koşu (Runner)"};
-    for (int i = 0; i < 3; ++i) {
-        if (i > 0) ImGui::SameLine();
-        bool active = (selectedGame_ == i);
-        if (active) {
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.133f, 0.560f, 0.360f, 0.96f));
-        }
-        if (ImGui::Button(titles[i])) {
-            selectedGame_ = i;
-        }
-        if (active) {
-            ImGui::PopStyleColor();
-        }
-    }
-
-    ImGui::Separator();
+    static const char* const kTitles[3] = {"Yılan", "Kelime", "Koşu"};
+    ui::segmented("games", kTitles, 3, &selectedGame_);
+    ui::gap(14.0f);
 
     switch (selectedGame_) {
         case 0: renderSnake(dt, dpiScale, panelW); break;
@@ -97,17 +86,18 @@ void FunGamesPanel::spawnSnakeFood() {
 }
 
 void FunGamesPanel::renderSnake(float dt, float dpiScale, float panelW) {
-    ImGui::Text("Skor: %d   |   Rekor: %d   |   Hız:", snakeScore_, snakeBest_);
+    ui::alignSmall();
+    ImGui::Text("Skor %d     Rekor %d     Hız", snakeScore_, snakeBest_);
     ImGui::SameLine();
-    if (ImGui::SmallButton(snakeFastMode_ ? "Hızlı" : "Normal")) {
+    if (ui::smallButton(snakeFastMode_ ? "Hızlı" : "Normal")) {
         snakeFastMode_ = !snakeFastMode_;
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton(snakePaused_ ? "Devam Et" : "Duraklat")) {
+    if (ui::smallButton(snakePaused_ ? "Devam Et" : "Duraklat")) {
         snakePaused_ = !snakePaused_;
     }
     ImGui::SameLine();
-    if (ImGui::SmallButton("Yeniden Başlat")) {
+    if (ui::smallButton("Yeniden Başlat")) {
         resetSnake();
     }
 
@@ -181,19 +171,20 @@ void FunGamesPanel::renderSnake(float dt, float dpiScale, float panelW) {
     }
 
     float canvasW = panelW - 44.0f * dpiScale;
-    float cell = std::floor(std::min(canvasW / kSnakeW, (280.0f * dpiScale) / kSnakeH));
+    float cell = std::floor(std::min(canvasW / kSnakeW, (376.0f * dpiScale) / kSnakeH));
     float boardW = cell * kSnakeW;
     float boardH = cell * kSnakeH;
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + std::max(0.0f, (canvasW - boardW) * 0.5f));
 
     ImVec2 p0 = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    dl->AddRectFilled(p0, ImVec2(p0.x + boardW, p0.y + boardH), IM_COL32(12, 17, 26, 255), 6.0f);
+    dl->AddRectFilled(p0, ImVec2(p0.x + boardW, p0.y + boardH), ui::kFeltDeep, 6.0f);
 
     for (int y = 0; y < kSnakeH; ++y) {
         for (int x = 0; x < kSnakeW; ++x) {
             if (((x + y) & 1) == 0) {
                 ImVec2 a(p0.x + x * cell, p0.y + y * cell);
-                dl->AddRectFilled(a, ImVec2(a.x + cell, a.y + cell), IM_COL32(18, 25, 38, 255));
+                dl->AddRectFilled(a, ImVec2(a.x + cell, a.y + cell), ui::kFeltSquare);
             }
         }
     }
@@ -213,9 +204,9 @@ void FunGamesPanel::renderSnake(float dt, float dpiScale, float panelW) {
     // Snake body
     for (int i = static_cast<int>(snakeBody_.size()) - 1; i >= 0; --i) {
         float frac = (snakeBody_.size() > 1) ? (static_cast<float>(i) / (snakeBody_.size() - 1)) : 0.0f;
-        int g = static_cast<int>(225 - 70 * frac);
-        int b = static_cast<int>(105 + 135 * frac);
-        ImU32 col = (i == 0) ? IM_COL32(52, 245, 130, 255) : IM_COL32(22, g, b, 245);
+        int g = static_cast<int>(205 - 95 * frac);
+        int b = static_cast<int>(137 - 50 * frac);
+        ImU32 col = (i == 0) ? ui::kIvory : IM_COL32(static_cast<int>(86 - 40 * frac), g, b, 255);
         ImVec2 a(p0.x + snakeBody_[i].first * cell + 1.5f, p0.y + snakeBody_[i].second * cell + 1.5f);
         ImVec2 z(p0.x + (snakeBody_[i].first + 1) * cell - 1.5f, p0.y + (snakeBody_[i].second + 1) * cell - 1.5f);
         dl->AddRectFilled(a, z, col, cell * 0.25f);
@@ -226,7 +217,7 @@ void FunGamesPanel::renderSnake(float dt, float dpiScale, float panelW) {
         }
     }
 
-    dl->AddRect(p0, ImVec2(p0.x + boardW, p0.y + boardH), IM_COL32(56, 189, 248, 120), 6.0f, 0, 1.8f);
+    dl->AddRect(p0, ImVec2(p0.x + boardW, p0.y + boardH), ui::kLine, 6.0f, 0, 1.8f);
 
     if (snakeGameOver_) {
         dl->AddRectFilled(p0, ImVec2(p0.x + boardW, p0.y + boardH), IM_COL32(8, 12, 18, 185), 6.0f);
@@ -250,7 +241,7 @@ void FunGamesPanel::resetWordle() {
     for (auto& r : wordleRows_) r.clear();
     wordleCurRow_ = 0;
     wordleState_ = 0;
-    wordleMsg_ = "4 harfli kelimeyi tahmin et! (I/U/O/S/G/C harfleri kullan)";
+    wordleMsg_ = "4 harfli kelimeyi tahmin et. Türkçe harfler yerine I, U, O, S, G, C yaz.";
 }
 
 void FunGamesPanel::submitWordleGuess() {
@@ -278,15 +269,16 @@ void FunGamesPanel::submitWordleGuess() {
 }
 
 void FunGamesPanel::renderWordle(float /*dt*/, float dpiScale, float panelW) {
-    ImGui::Text("Seri: %d", wordleStreak_);
+    ui::alignSmall();
+    ImGui::Text("Seri %d", wordleStreak_);
     ImGui::SameLine();
-    if (ImGui::SmallButton("Yeni Kelime")) {
+    if (ui::smallButton("Yeni Kelime")) {
         resetWordle();
     }
     if (!wordleMsg_.empty()) {
         ImVec4 mc = (wordleState_ == 1) ? ImVec4(0.133f, 0.827f, 0.400f, 1.0f)
                   : (wordleState_ == 2) ? ImVec4(0.984f, 0.443f, 0.522f, 1.0f)
-                                        : ImVec4(0.68f, 0.78f, 0.90f, 1.0f);
+                                        : ImGui::ColorConvertU32ToFloat4(ui::kMuted);
         ImGui::TextColored(mc, "%s", wordleMsg_.c_str());
     }
 
@@ -357,14 +349,14 @@ void FunGamesPanel::renderWordle(float /*dt*/, float dpiScale, float panelW) {
             ImVec2 a(p0.x + c * (cell + gap), p0.y + r * (cell + gap));
             ImVec2 b(a.x + cell, a.y + cell);
 
-            ImU32 fill = IM_COL32(22, 28, 40, 255);
-            ImU32 border = IM_COL32(60, 74, 98, 220);
+            ImU32 fill = ui::kFeltDeep;
+            ImU32 border = IM_COL32(239, 230, 207, 60);
             if (evaluated) {
                 if (st[c] == 2)      { fill = IM_COL32(34, 155, 76, 255);  border = fill; }
                 else if (st[c] == 1) { fill = IM_COL32(195, 155, 36, 255); border = fill; }
-                else                 { fill = IM_COL32(55, 62, 74, 255);   border = fill; }
+                else                 { fill = ui::kControl;   border = fill; }
             } else if (r == wordleCurRow_ && c < static_cast<int>(wordleRows_[r].size())) {
-                border = IM_COL32(130, 170, 220, 255);
+                border = ui::kIvory;
             }
 
             dl->AddRectFilled(a, b, fill, 5.0f);
@@ -384,9 +376,16 @@ void FunGamesPanel::renderWordle(float /*dt*/, float dpiScale, float panelW) {
 
     // On-screen QWERTY clickable keyboard
     const char* kbRows[3] = {"QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
+    const float keyW = 42.0f * dpiScale;
+    const float actW = 58.0f * dpiScale;
+    const float keyGap = ImGui::GetStyle().ItemSpacing.x;
+    const float left = ImGui::GetCursorPosX();
     for (int ri = 0; ri < 3; ++ri) {
+        int n = static_cast<int>(std::strlen(kbRows[ri]));
+        float rowW = n * keyW + (n - 1) * keyGap + (ri == 2 ? 2 * (actW + keyGap) : 0.0f);
+        ImGui::SetCursorPosX(left + std::max(0.0f, (panelW - 44.0f * dpiScale - rowW) * 0.5f));
         if (ri == 2) {
-            if (ImGui::Button("GİR", ImVec2(42.0f * dpiScale, 0.0f))) submitWordleGuess();
+            if (ImGui::Button("GİR", ImVec2(actW, 0.0f))) submitWordleGuess();
             ImGui::SameLine();
         }
         const char* keys = kbRows[ri];
@@ -394,13 +393,13 @@ void FunGamesPanel::renderWordle(float /*dt*/, float dpiScale, float panelW) {
             if (ki > 0) ImGui::SameLine();
             char ch = keys[ki];
             int st = letterState[ch - 'A'];
-            ImVec4 col = (st == 2) ? ImVec4(0.13f, 0.61f, 0.30f, 1.0f)
+            ImVec4 col = (st == 2) ? ImVec4(0.133f, 0.608f, 0.298f, 1.0f)
                        : (st == 1) ? ImVec4(0.76f, 0.60f, 0.14f, 1.0f)
-                       : (st == 0) ? ImVec4(0.20f, 0.23f, 0.28f, 1.0f)
-                                   : ImVec4(0.14f, 0.24f, 0.38f, 0.95f);
+                       : (st == 0) ? ImGui::ColorConvertU32ToFloat4(ui::kFeltDeep)
+                                   : ImGui::ColorConvertU32ToFloat4(ui::kControl);
             ImGui::PushStyleColor(ImGuiCol_Button, col);
             char lbl[2] = {ch, 0};
-            if (ImGui::Button(lbl, ImVec2(24.0f * dpiScale, 0.0f))) {
+            if (ImGui::Button(lbl, ImVec2(keyW, 0.0f))) {
                 if (wordleState_ == 0 && wordleRows_[wordleCurRow_].size() < 4) {
                     wordleRows_[wordleCurRow_] += ch;
                 }
@@ -409,7 +408,7 @@ void FunGamesPanel::renderWordle(float /*dt*/, float dpiScale, float panelW) {
         }
         if (ri == 2) {
             ImGui::SameLine();
-            if (ImGui::Button("SİL", ImVec2(42.0f * dpiScale, 0.0f))) {
+            if (ImGui::Button("SİL", ImVec2(actW, 0.0f))) {
                 if (wordleState_ == 0 && !wordleRows_[wordleCurRow_].empty()) {
                     wordleRows_[wordleCurRow_].pop_back();
                 }
@@ -438,10 +437,11 @@ void FunGamesPanel::resetRunner() {
 }
 
 void FunGamesPanel::renderRunner(float dt, float dpiScale, float panelW) {
-    ImGui::Text("Skor: %d  |  Mesafe: %dm  |  Altın: %d  |  Rekor: %d",
+    ui::alignSmall();
+    ImGui::Text("Skor %d     Mesafe %d m     Altın %d     Rekor %d",
         runnerScore_, static_cast<int>(runnerDist_ / 18.0f), runnerCoins_, runnerBest_);
     ImGui::SameLine();
-    if (ImGui::SmallButton("Yeniden Başlat")) {
+    if (ui::smallButton("Yeniden Başlat")) {
         resetRunner();
     }
 
@@ -558,8 +558,8 @@ void FunGamesPanel::renderRunner(float dt, float dpiScale, float panelW) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
     dl->AddRectFilledMultiColor(p0, ImVec2(p0.x + viewW, p0.y + groundY),
-        IM_COL32(14, 24, 48, 255), IM_COL32(14, 24, 48, 255),
-        IM_COL32(26, 46, 82, 255), IM_COL32(26, 46, 82, 255));
+        IM_COL32(12, 24, 28, 255), IM_COL32(12, 24, 28, 255),
+        IM_COL32(30, 62, 58, 255), IM_COL32(30, 62, 58, 255));
 
     for (int ci = 0; ci < 5; ++ci) {
         float cx = std::fmod((ci * 170.0f - runnerDist_ * 0.18f) + 20000.0f, viewW + 80.0f) - 40.0f;
@@ -568,10 +568,11 @@ void FunGamesPanel::renderRunner(float dt, float dpiScale, float panelW) {
         dl->AddCircleFilled(ImVec2(p0.x + cx + 12.0f * dpiScale, p0.y + cy + 2.0f), 11.0f * dpiScale, IM_COL32(255, 255, 255, 22));
     }
 
-    dl->AddRectFilled(ImVec2(p0.x, p0.y + groundY), ImVec2(p0.x + viewW, p0.y + viewH), IM_COL32(28, 38, 52, 255));
+    dl->AddRectFilled(ImVec2(p0.x, p0.y + groundY), ImVec2(p0.x + viewW, p0.y + viewH), ui::kFeltSquare);
     dl->AddLine(ImVec2(p0.x, p0.y + groundY), ImVec2(p0.x + viewW, p0.y + groundY), IM_COL32(34, 211, 102, 220), 2.5f);
     float tileStep = 40.0f * dpiScale;
     float offset = std::fmod(runnerDist_ * dpiScale, tileStep);
+    dl->PushClipRect(p0, ImVec2(p0.x + viewW, p0.y + viewH), true);
     for (float tx = -offset; tx < viewW; tx += tileStep) {
         dl->AddLine(ImVec2(p0.x + tx, p0.y + groundY + 4), ImVec2(p0.x + tx - 14.0f * dpiScale, p0.y + viewH),
             IM_COL32(56, 189, 248, 55), 1.5f);
@@ -621,7 +622,8 @@ void FunGamesPanel::renderRunner(float dt, float dpiScale, float panelW) {
             IM_COL32(255, 255, 255, 255), gTxt);
     }
 
-    dl->AddRect(p0, ImVec2(p0.x + viewW, p0.y + viewH), IM_COL32(56, 189, 248, 120), 6.0f, 0, 1.8f);
+    dl->PopClipRect();
+    dl->AddRect(p0, ImVec2(p0.x + viewW, p0.y + viewH), ui::kLine, 6.0f, 0, 1.8f);
     ImGui::InvisibleButton("##runner_canvas", ImVec2(viewW, viewH));
     if (ImGui::IsItemClicked(ImGuiMouseButton_Left)) {
         triggerJump();

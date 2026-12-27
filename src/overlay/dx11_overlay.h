@@ -7,8 +7,6 @@
 #include <cstdint>
 #include <string>
 
-struct ImFont;
-
 struct InteractiveRect {
     float x = 0.0f;
     float y = 0.0f;
@@ -36,7 +34,6 @@ public:
     int width() const { return width_; }
     int height() const { return height_; }
     float dpiScale() const { return dpiScale_; }
-    ImFont* boldFont() const { return boldFont_; }
     void setAntiObs(bool enabled);
     bool isAntiObsEnabled() const { return antiObsEnabled_; }
     bool loadPieceTextures(const std::string& piecesDir);
@@ -67,11 +64,11 @@ private:
     int width_ = 1920;
     int height_ = 1080;
     float dpiScale_ = 1.0f;
-    ImFont* regularFont_ = nullptr;
-    ImFont* boldFont_ = nullptr;
     bool clickThrough_ = true;
     bool antiObsEnabled_ = true;
     bool shouldClose_ = false;
+    uint64_t lastFrameHash_ = 0;
+    ULONGLONG lastPresentMs_ = 0;
     std::array<void*, 12> pieceTextures_{};
     void* playerAvatarTex_ = nullptr;
 };

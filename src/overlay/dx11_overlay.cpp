@@ -1,4 +1,5 @@
 #include "overlay/dx11_overlay.h"
+#include "overlay/ui_kit.h"
 
 #include <dwmapi.h>
 #include <dxgi.h>
@@ -9,6 +10,7 @@
 #include "stb_image.h"
 
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -54,6 +56,38 @@ void setWindowExcludeFromCapture(HWND hwnd, bool enabled) {
     if (fn) {
         fn(hwnd, enabled ? kWdaExcludeFromCapture : 0x00000000);
     }
+}
+
+uint64_t hashBytes(uint64_t h, const void* data, size_t len) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (; len >= 8; p += 8, len -= 8) {
+        uint64_t v;
+        std::memcpy(&v, p, 8);
+        h = (h ^ v) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 32;
+    }
+    for (; len > 0; ++p, --len) h = (h ^ *p) * 0x100000001B3ull;
+    return h;
+}
+
+uint64_t drawDataHash(const ImDrawData* dd) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    if (dd->Textures) {
+        for (const ImTextureData* tex : *dd->Textures) {
+            if (tex->Status != ImTextureStatus_OK) h ^= static_cast<uint64_t>(ImGui::GetFrameCount()) << 1 | 1; // Pending upload
+        }
+    }
+    for (const ImDrawList* dl : dd->CmdLists) {
+        h = hashBytes(h, dl->VtxBuffer.Data, static_cast<size_t>(dl->VtxBuffer.size_in_bytes()));
+        h = hashBytes(h, dl->IdxBuffer.Data, static_cast<size_t>(dl->IdxBuffer.size_in_bytes()));
+        for (const ImDrawCmd& c : dl->CmdBuffer) {
+            const ImTextureID tex = c.TexRef._TexData ? c.TexRef._TexData->TexID : c.TexRef._TexID;
+            h = hashBytes(h, &c.ClipRect, sizeof(c.ClipRect));
+            h = hashBytes(h, &tex, sizeof(tex));
+            h = hashBytes(h, &c.ElemCount, sizeof(c.ElemCount));
+        }
+    }
+    return h;
 }
 
 } // namespace
@@ -125,83 +159,7 @@ bool DX11Overlay::init(const wchar_t* title) {
     io.IniFilename = nullptr;
     io.ConfigDebugHighlightIdConflicts = false;
 
-    // Load crisp Segoe UI font with full Turkish glyph support scaled to Windows DPI
-    static const ImWchar turkishRanges[] = {
-        0x0020, 0x00FF,
-        0x011E, 0x011F, // Ğ, ğ
-        0x0130, 0x0131, // İ, ı
-        0x015E, 0x015F, // Ş, ş
-        0
-    };
-
-    const char* regularPath = nullptr;
-    if (std::filesystem::exists("C:\\Windows\\Fonts\\segoeui.ttf")) {
-        regularPath = "C:\\Windows\\Fonts\\segoeui.ttf";
-    } else if (std::filesystem::exists("C:\\Windows\\Fonts\\arial.ttf")) {
-        regularPath = "C:\\Windows\\Fonts\\arial.ttf";
-    }
-
-    if (regularPath) {
-        regularFont_ = io.Fonts->AddFontFromFileTTF(regularPath, 18.0f * dpiScale_, nullptr, turkishRanges);
-    }
-    if (!regularFont_) {
-        regularFont_ = io.Fonts->AddFontDefault();
-    }
-
-    if (std::filesystem::exists("C:\\Windows\\Fonts\\segoeuib.ttf")) {
-        boldFont_ = io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeuib.ttf", 21.0f * dpiScale_, nullptr, turkishRanges);
-    } else if (regularPath) {
-        boldFont_ = io.Fonts->AddFontFromFileTTF(regularPath, 21.0f * dpiScale_, nullptr, turkishRanges);
-    }
-    if (!boldFont_) {
-        boldFont_ = regularFont_;
-    }
-
-    // Modern obsidian-slate glass theme
-    ImGui::StyleColorsDark();
-    ImGuiStyle& style = ImGui::GetStyle();
-    style.WindowRounding = 12.0f;
-    style.ChildRounding = 10.0f;
-    style.FrameRounding = 8.0f;
-    style.PopupRounding = 8.0f;
-    style.ScrollbarRounding = 8.0f;
-    style.GrabRounding = 6.0f;
-    style.TabRounding = 7.0f;
-    style.WindowBorderSize = 1.0f;
-    style.ChildBorderSize = 1.0f;
-    style.FrameBorderSize = 0.0f;
-    style.WindowPadding = ImVec2(14.0f, 12.0f);
-    style.FramePadding = ImVec2(10.0f, 6.0f);
-    style.ItemSpacing = ImVec2(8.0f, 8.0f);
-    style.Alpha = 0.98f;
-
-    ImVec4* cols = style.Colors;
-    cols[ImGuiCol_WindowBg]         = ImVec4(0.047f, 0.063f, 0.094f, 0.94f); // #0C1018
-    cols[ImGuiCol_ChildBg]          = ImVec4(0.078f, 0.106f, 0.157f, 0.90f); // #141B28
-    cols[ImGuiCol_PopupBg]          = ImVec4(0.060f, 0.082f, 0.125f, 0.96f);
-    cols[ImGuiCol_Border]           = ImVec4(0.180f, 0.240f, 0.340f, 0.55f);
-    cols[ImGuiCol_Text]             = ImVec4(0.930f, 0.950f, 0.980f, 1.00f);
-    cols[ImGuiCol_TextDisabled]     = ImVec4(0.520f, 0.580f, 0.680f, 1.00f);
-    cols[ImGuiCol_TitleBg]          = ImVec4(0.055f, 0.075f, 0.115f, 1.00f);
-    cols[ImGuiCol_TitleBgActive]    = ImVec4(0.075f, 0.110f, 0.175f, 1.00f);
-    cols[ImGuiCol_FrameBg]          = ImVec4(0.110f, 0.149f, 0.220f, 0.95f);
-    cols[ImGuiCol_FrameBgHovered]   = ImVec4(0.150f, 0.205f, 0.298f, 1.00f);
-    cols[ImGuiCol_FrameBgActive]    = ImVec4(0.180f, 0.250f, 0.360f, 1.00f);
-    cols[ImGuiCol_Button]           = ImVec4(0.130f, 0.230f, 0.360f, 0.92f);
-    cols[ImGuiCol_ButtonHovered]    = ImVec4(0.180f, 0.340f, 0.520f, 1.00f);
-    cols[ImGuiCol_ButtonActive]     = ImVec4(0.110f, 0.200f, 0.320f, 1.00f);
-    cols[ImGuiCol_SliderGrab]       = ImVec4(0.133f, 0.827f, 0.400f, 0.95f); // #22D366
-    cols[ImGuiCol_SliderGrabActive] = ImVec4(0.220f, 0.741f, 0.973f, 1.00f); // #38BDF8
-    cols[ImGuiCol_CheckMark]        = ImVec4(0.133f, 0.827f, 0.400f, 1.00f);
-    cols[ImGuiCol_Tab]              = ImVec4(0.090f, 0.125f, 0.190f, 0.90f);
-    cols[ImGuiCol_TabHovered]       = ImVec4(0.160f, 0.280f, 0.440f, 1.00f);
-    cols[ImGuiCol_TabSelected]      = ImVec4(0.133f, 0.520f, 0.400f, 0.95f);
-    cols[ImGuiCol_Header]           = ImVec4(0.140f, 0.240f, 0.360f, 0.85f);
-    cols[ImGuiCol_HeaderHovered]    = ImVec4(0.180f, 0.320f, 0.480f, 0.95f);
-    cols[ImGuiCol_HeaderActive]     = ImVec4(0.220f, 0.380f, 0.560f, 1.00f);
-    cols[ImGuiCol_Separator]        = ImVec4(0.200f, 0.260f, 0.360f, 0.50f);
-
-    style.ScaleAllSizes(dpiScale_);
+    ui::loadTheme(dpiScale_);
 
     ImGui_ImplWin32_Init(hwnd_);
     ImGui_ImplDX11_Init(device_, context_);
@@ -467,6 +425,18 @@ void DX11Overlay::endFrame(bool captureClicksEverywhere, const InteractiveRect& 
     updateClickThrough(wantClickThrough);
 
     ImGui::Render();
+
+    // The window covers the whole screen, so every Present makes Windows recompose everything below it.
+    // Skip that while the picture stays the same (refreshed once a second just in case).
+    const uint64_t hash = drawDataHash(ImGui::GetDrawData());
+    const ULONGLONG now = GetTickCount64();
+    if (hash == lastFrameHash_ && now - lastPresentMs_ < 1000) {
+        Sleep(12);
+        return;
+    }
+    lastFrameHash_ = hash;
+    lastPresentMs_ = now;
+
     const float clearColor[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     context_->OMSetRenderTargets(1, &rtv_, nullptr);
     context_->ClearRenderTargetView(rtv_, clearColor);

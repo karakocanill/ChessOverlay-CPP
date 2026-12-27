@@ -9,8 +9,14 @@ struct FrameBGRA {
     int width = 0;
     int height = 0;
     std::vector<uint8_t> data; // 4 bytes per pixel: B, G, R, A
+    int originX = 0; // Screen position of the top-left pixel
+    int originY = 0;
 
     bool empty() const { return width <= 0 || height <= 0 || data.empty(); }
+};
+
+struct CaptureRegion {
+    int x = 0, y = 0, w = 0, h = 0; // w == 0: whole screen
 };
 
 class ScreenCapture {
@@ -24,11 +30,13 @@ public:
     bool init();
     void shutdown();
 
-    // When Anti-OBS is OFF (overlay visible to OBS/screenshots), use GDI BitBlt without
-    // CAPTUREBLT so WS_EX_LAYERED overlay arrows are never captured by vision.
+    // When Anti-OBS is OFF the overlay is part of every screen copy, even without CAPTUREBLT, and its own
+    // arrows would be read as pieces and moves. The window that shows the board is read instead.
     void setPreferGdiNoLayered(bool enable) { preferGdiNoLayered_.store(enable); }
 
-    bool capture(FrameBGRA& outFrame);
+    // Reading only the board instead of the whole screen is several times cheaper.
+    // Pass the same frame again each time: it is left as it is when nothing on screen changed.
+    bool capture(FrameBGRA& outFrame, CaptureRegion region = {});
 
     std::string backendName() const;
     int screenWidth() const { return width_; }
@@ -38,18 +46,21 @@ private:
     bool initDxgi();
     void releaseDxgi();
     void releaseGdi();
-    bool captureDxgi(FrameBGRA& outFrame);
-    bool captureGdi(FrameBGRA& outFrame);
+    bool captureDxgi(FrameBGRA& outFrame, const CaptureRegion& r);
+    bool captureGdi(FrameBGRA& outFrame, const CaptureRegion& r);
+
+    bool captureWindow(FrameBGRA& outFrame, const CaptureRegion& r);
+    bool ensureDib(int w, int h);
 
     struct DxgiImpl;
     struct GdiImpl;
     DxgiImpl* dxgi_ = nullptr;
     GdiImpl* gdi_ = nullptr;
+    void* unreadableWindow_ = nullptr; // Window that only returns black
 
     int width_ = 0;
     int height_ = 0;
     bool usingDxgi_ = false;
     std::atomic<bool> preferGdiNoLayered_{false};
     int dxgiTimeoutStreak_ = 0;
-    FrameBGRA lastFrame_;
 };

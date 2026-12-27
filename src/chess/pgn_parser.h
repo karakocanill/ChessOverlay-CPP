@@ -20,6 +20,8 @@ struct PlyRecord {
     std::string beforeFen;
     std::string afterFen;
     char boardAfter[8][8]{};
+
+    bool isCheckmate() const { return san.find('#') != std::string::npos; }
 };
 
 struct ParsedGame {

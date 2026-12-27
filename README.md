@@ -68,9 +68,10 @@ And linked with `-static -static-libgcc -static-libstdc++`, the compiled binary 
 
 Making a window float transparently over a game on Windows is easy. Making it **not steal mouse clicks**, **scale cleanly on 150% DPI displays**, **survive full-screen / Snipping Tool interruptions**, and **hide itself from OBS on demand** took way more trial and error than expected.
 
+- **A menu that looks like it belongs to a chess player:** The F9 panel uses its own component kit (`ui_kit`) instead of stock ImGui widgets. The navigation is a chess file: eight squares, one piece per page in back-rank order, and the active page is the ivory square. A compact mode shrinks the panel to just the current move.
 - **Click-through hit testing:** The overlay uses `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE` with DWM frame extension (`DwmExtendFrameIntoClientArea`). Every frame, we dynamically toggle hit-testing only when the cursor enters the active ImGui control panel rectangle — the moment your mouse leaves the panel, clicks pass straight through to the chess board.
 - **Anti-OBS toggle (`F11`):** Calls `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` dynamically. When enabled, capture software (OBS, Discord screen share, etc.) simply doesn't see the overlay.
-- **The DXGI / Layered-Window feedback trap:** When Anti-OBS is *turned off*, DXGI Desktop Duplication can end up capturing your own overlay arrows on top of the board and feeding them back into the piece recognizer! So whenever `antiObs` is disabled, capture automatically switches to a GDI mode that skips layered windows (`setPreferGdiNoLayered(!antiObs)`). That single insight eliminated an entire class of phantom "piece disappeared" bugs.
+- **The DXGI / Layered-Window feedback trap:** When Anti-OBS is *turned off*, DXGI Desktop Duplication can end up capturing your own overlay arrows on top of the board and feeding them back into the piece recognizer! A plain GDI `BitBlt` without `CAPTUREBLT` does not help: measured on Windows 10, it contains the arrows too. So whenever `antiObs` is disabled, the program reads the window that shows the board directly (`PrintWindow` with `PW_RENDERFULLCONTENT`), which never contains the overlay.
 - **Clean console startup:** Launches with a brief status banner in the console, initializes DX11 + Stockfish, and then hides the taskbar clutter so it runs quietly in the background until you hit `F10`.
 
 ---
@@ -105,7 +106,7 @@ Here's the pipeline in `src/vision/`:
 What went into making it feel rock-solid:
 - **MultiPV (1–10 lines) + WDL:** Shows real win/draw/loss probabilities alongside centipawn/mate scores.
 - **Auto-Recovery:** If the engine process ever exits unexpectedly, `ensureRunningLocked()` restarts it seamlessly and re-applies `Threads`, `Hash`, `MultiPV`, `UCI_LimitStrength`/`UCI_Elo`, and `Skill Level`.
-- **Single Elo Knob:** Under the hood, `configureByElo()` chooses thread count (`clamp(hwThreads - 4, 4, 16)`), 1024 MB Hash, `Skill Level` for `< 1350`, `UCI_LimitStrength` for `1350–2999`, and full-strength Stockfish at `3000`.
+- **Single Elo Knob:** Stockfish always searches at full strength. Its own `Skill Level` / `UCI_Elo` options pick a *random* weaker move on every search, so `MoveStabilizer` picks a level-appropriate move by a fixed rule instead: same position, same suggestion. It also stops near-equal moves from swapping places.
 - **Atomic Depth-Snapshot Commits** *(see the "Dancing Arrows" war story below!)*.
 
 ---
@@ -162,7 +163,7 @@ Every real project has a graveyard of bugs that cost hours at 3 AM. Here are the
 
 ### 8. Side Quests (Because Why Not?)
 
-Inside the `Eğlence` (Fun) tab of the overlay sit three tiny zero-asset ImGui mini-games I built to take breaks between debugging sessions:
+Inside the `Mola` (Break) page of the overlay sit three tiny zero-asset ImGui mini-games I built to take breaks between debugging sessions:
 - **Snake** (with keyboard-focus capture so arrow keys don't hijack the overlay menu!)
 - **4-Letter Wordle**
 - **Endless Runner**
@@ -221,7 +222,7 @@ ChessOverlay-CPP/
 | Hotkey | Action |
 | :--- | :--- |
 | **`Insert`** / **`F9`** | Show / hide the control panel |
-| **`Enter`** | Auto-detect & rescan the chess board *(suppressed while typing or playing mini-games)* |
+| **`Enter`** | Auto-detect & rescan the chess board *(only while the menu is open or no board has been found)* |
 | **`F3`** | Manually drag-select the board region *(with automatic grid snapping)* |
 | **`F5`** | Manually toggle side to move (`White ↔ Black`) |
 | **`F6`** | Flip board orientation *(disables auto-flip)* |
@@ -239,7 +240,7 @@ Building this taught me more about practical Windows systems engineering than an
 1. **Multithreaded UI ↔ Vision ↔ Engine separation:** Locking rules matter. Keeping `cmdMutex_` strictly ordered before `mutex_` inside `StockfishUCI` and publishing snapshots to the DX11 render loop prevented deadlocks and UI stalls.
 2. **Never trust streaming engine output for visuals:** Raw UCI streams are noisy — partial depths, aspiration-window fail-highs/fail-lows, and stale lines after a `stop` will make any UI jitter unless you commit complete depth snapshots atomically.
 3. **Computer vision without neural nets goes surprisingly far:** Periodicity-based grid detection + normalized template matching + live calibration + strict chess-rule invariants (occupancy + legality) beats brittle color thresholds every single time.
-4. **Windows capture APIs have subtle interactions:** `WDA_EXCLUDEFROMCAPTURE` interacts with DXGI Desktop Duplication; falling back to GDI when Anti-OBS is off prevents self-capture feedback loops.
+4. **Windows capture APIs have subtle interactions:** `WDA_EXCLUDEFROMCAPTURE` interacts with DXGI Desktop Duplication; reading the browser window itself when Anti-OBS is off prevents self-capture feedback loops.
 5. **Dear ImGui IDs and printf formats bite quietly:** Duplicate labels collide across sibling scopes unless you append `##id`, and passing user-facing `%` characters directly to `TextDisabled()` triggers printf parsing.
 6. **Build-in self-tests pay for themselves immediately:** Having a headless `--self-test` flag covering 18 subsystems (Stockfish UCI, mate-in-1, auto-recovery, PNG bank recognition, hybrid 4-ply tracking, 2-ply simultaneous reply, DXGI capture, config round-trip, PGN parsing, game review, Chess.com API, player analysis, and Coach envelope logic) made every refactor fearless.
 

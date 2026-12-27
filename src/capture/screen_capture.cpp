@@ -3,7 +3,9 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dwmapi.h>
 
+#include <algorithm>
 #include <cstring>
 
 struct ScreenCapture::DxgiImpl {
@@ -44,14 +46,13 @@ bool ScreenCapture::init() {
 void ScreenCapture::shutdown() {
     releaseDxgi();
     releaseGdi();
-    lastFrame_ = FrameBGRA{};
     usingDxgi_ = false;
     dxgiTimeoutStreak_ = 0;
 }
 
 std::string ScreenCapture::backendName() const {
     if (preferGdiNoLayered_.load()) {
-        return "GDI (Anti-OBS Kapali Modu)";
+        return "Pencere okuma";
     }
     return usingDxgi_ ? "DXGI Desktop Duplication" : "GDI BitBlt";
 }
@@ -198,25 +199,46 @@ bool ScreenCapture::initDxgi() {
     return true;
 }
 
-bool ScreenCapture::capture(FrameBGRA& outFrame) {
-    if (preferGdiNoLayered_.load()) {
-        return captureGdi(outFrame);
-    }
-    if (usingDxgi_) {
-        if (captureDxgi(outFrame)) {
-            return true;
-        }
-        if (captureGdi(outFrame)) {
-            return true;
-        }
-        return false;
-    }
-    return captureGdi(outFrame);
+namespace {
+
+bool matches(const FrameBGRA& f, const CaptureRegion& r) {
+    return !f.empty() && f.originX == r.x && f.originY == r.y && f.width == r.w && f.height == r.h;
 }
 
-bool ScreenCapture::captureDxgi(FrameBGRA& outFrame) {
+void prepare(FrameBGRA& f, const CaptureRegion& r) {
+    f.width = r.w;
+    f.height = r.h;
+    f.originX = r.x;
+    f.originY = r.y;
+    f.data.resize(static_cast<size_t>(r.w) * r.h * 4);
+}
+
+CaptureRegion clipped(CaptureRegion r, int w, int h) {
+    if (r.w <= 0 || r.h <= 0) return {0, 0, w, h};
+    const int x1 = std::min(w, r.x + r.w), y1 = std::min(h, r.y + r.h);
+    r.x = std::max(0, r.x);
+    r.y = std::max(0, r.y);
+    r.w = x1 - r.x;
+    r.h = y1 - r.y;
+    return (r.w > 0 && r.h > 0) ? r : CaptureRegion{0, 0, w, h};
+}
+
+} // namespace
+
+bool ScreenCapture::capture(FrameBGRA& outFrame, CaptureRegion region) {
+    if (preferGdiNoLayered_.load()) {
+        // Without a region the board is still being looked for, so there are no arrows on screen to avoid
+        if (region.w > 0 && captureWindow(outFrame, clipped(region, width_, height_))) return true;
+    } else if (usingDxgi_ && captureDxgi(outFrame, region)) {
+        return true;
+    }
+    return captureGdi(outFrame, region);
+}
+
+bool ScreenCapture::captureDxgi(FrameBGRA& outFrame, const CaptureRegion& region) {
     if (!dxgi_ || !dxgi_->duplication) return false;
 
+    const CaptureRegion r = clipped(region, width_, height_);
     DXGI_OUTDUPL_FRAME_INFO frameInfo{};
     IDXGIResource* resource = nullptr;
     HRESULT hr = dxgi_->duplication->AcquireNextFrame(16, &frameInfo, &resource);
@@ -225,17 +247,8 @@ bool ScreenCapture::captureDxgi(FrameBGRA& outFrame) {
         ++dxgiTimeoutStreak_;
         // Periodically refresh via GDI on consecutive timeouts so Windows 11 MPO /
         // hardware-composited browser surfaces never go stale.
-        if (lastFrame_.empty() || (dxgiTimeoutStreak_ % 5) == 0) {
-            if (captureGdi(outFrame)) {
-                lastFrame_ = outFrame;
-                return true;
-            }
-        }
-        if (!lastFrame_.empty()) {
-            outFrame = lastFrame_;
-            return true;
-        }
-        return false;
+        if (matches(outFrame, r) && (dxgiTimeoutStreak_ % 5) != 0) return true;
+        return captureGdi(outFrame, region);
     }
 
     dxgiTimeoutStreak_ = 0;
@@ -244,7 +257,7 @@ bool ScreenCapture::captureDxgi(FrameBGRA& outFrame) {
         if (resource) resource->Release();
         releaseDxgi();
         if (initDxgi()) {
-            return captureGdi(outFrame);
+            return captureGdi(outFrame, region);
         }
         usingDxgi_ = false;
         return false;
@@ -268,19 +281,15 @@ bool ScreenCapture::captureDxgi(FrameBGRA& outFrame) {
         return false;
     }
 
-    outFrame.width = width_;
-    outFrame.height = height_;
-    outFrame.data.resize(static_cast<size_t>(width_) * height_ * 4);
-
+    prepare(outFrame, r);
     const uint8_t* src = static_cast<const uint8_t*>(mapped.pData);
-    uint8_t* dst = outFrame.data.data();
-    const size_t rowBytes = static_cast<size_t>(width_) * 4;
-    for (int y = 0; y < height_; ++y) {
-        std::memcpy(dst + static_cast<size_t>(y) * rowBytes, src + static_cast<size_t>(y) * mapped.RowPitch, rowBytes);
+    const size_t rowBytes = static_cast<size_t>(r.w) * 4;
+    for (int y = 0; y < r.h; ++y) {
+        std::memcpy(outFrame.data.data() + y * rowBytes,
+                    src + static_cast<size_t>(r.y + y) * mapped.RowPitch + static_cast<size_t>(r.x) * 4, rowBytes);
     }
 
     dxgi_->context->Unmap(dxgi_->staging, 0);
-    lastFrame_ = outFrame;
     return true;
 }
 
@@ -295,13 +304,7 @@ void ScreenCapture::releaseGdi() {
     gdi_ = nullptr;
 }
 
-bool ScreenCapture::captureGdi(FrameBGRA& outFrame) {
-    int w = GetSystemMetrics(SM_CXSCREEN);
-    int h = GetSystemMetrics(SM_CYSCREEN);
-    if (w <= 0 || h <= 0) return false;
-    width_ = w;
-    height_ = h;
-
+bool ScreenCapture::ensureDib(int w, int h) {
     if (!gdi_ || gdi_->w != w || gdi_->h != h) {
         releaseGdi();
         HDC screenDC = GetDC(nullptr);
@@ -340,19 +343,74 @@ bool ScreenCapture::captureGdi(FrameBGRA& outFrame) {
         gdi_->w = w;
         gdi_->h = h;
     }
+    return true;
+}
+
+// Reads the window below the overlay directly. Its pixels line up exactly with the screen.
+bool ScreenCapture::captureWindow(FrameBGRA& outFrame, const CaptureRegion& r) {
+    HWND target = nullptr;
+    RECT wr{};
+    for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
+        if (!IsWindowVisible(h) || IsIconic(h) || !GetWindowRect(h, &wr)) continue;
+        constexpr int kSlack = 8; // The region has a small margin; the board may touch the window's edge
+        if (wr.left > r.x + kSlack || wr.top > r.y + kSlack ||
+            wr.right < r.x + r.w - kSlack || wr.bottom < r.y + r.h - kSlack) continue;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid == GetCurrentProcessId() || (GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TRANSPARENT)) continue;
+        DWORD cloaked = 0;
+        DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+        if (cloaked) continue;
+        target = h;
+        break;
+    }
+    if (!target || target == unreadableWindow_ || IsHungAppWindow(target)) return false;
+
+    const int w = wr.right - wr.left, h = wr.bottom - wr.top;
+    if (!ensureDib(w, h)) return false;
+    constexpr UINT kRenderFullContent = 2; // PW_RENDERFULLCONTENT: includes what the browser draws on the GPU
+    if (!PrintWindow(target, gdi_->memDC, kRenderFullContent)) return false;
+    GdiFlush();
+
+    prepare(outFrame, r);
+    const uint8_t* src = static_cast<const uint8_t*>(gdi_->bits);
+    std::fill(outFrame.data.begin(), outFrame.data.end(), uint8_t{0});
+    const int x0 = std::max<int>(r.x, wr.left), x1 = std::min<int>(r.x + r.w, wr.right);
+    const int y0 = std::max<int>(r.y, wr.top), y1 = std::min<int>(r.y + r.h, wr.bottom);
+    bool black = true;
+    for (int y = y0; y < y1; ++y) {
+        const uint8_t* row = src + (static_cast<size_t>(y - wr.top) * w + (x0 - wr.left)) * 4;
+        std::memcpy(outFrame.data.data() + (static_cast<size_t>(y - r.y) * r.w + (x0 - r.x)) * 4, row, static_cast<size_t>(x1 - x0) * 4);
+        for (int x = 0; black && x < x1 - x0; x += 16) black = (row[x * 4] | row[x * 4 + 1] | row[x * 4 + 2]) < 8;
+    }
+    if (black) unreadableWindow_ = target;
+    return !black;
+}
+
+bool ScreenCapture::captureGdi(FrameBGRA& outFrame, const CaptureRegion& region) {
+    int w = GetSystemMetrics(SM_CXSCREEN);
+    int h = GetSystemMetrics(SM_CYSCREEN);
+    if (w <= 0 || h <= 0) return false;
+    width_ = w;
+    height_ = h;
+
+    if (!ensureDib(w, h)) return false;
 
     HDC screenDC = GetDC(nullptr);
     if (!screenDC) return false;
 
-    // Omit CAPTUREBLT so WS_EX_LAYERED overlay arrows are never captured by vision
-    BOOL ok = BitBlt(gdi_->memDC, 0, 0, w, h, screenDC, 0, 0, SRCCOPY);
+    const CaptureRegion r = clipped(region, w, h);
+    BOOL ok = BitBlt(gdi_->memDC, 0, 0, r.w, r.h, screenDC, r.x, r.y, SRCCOPY);
     ReleaseDC(nullptr, screenDC);
+    GdiFlush();
 
     if (ok) {
-        outFrame.width = w;
-        outFrame.height = h;
-        outFrame.data.resize(static_cast<size_t>(w) * h * 4);
-        std::memcpy(outFrame.data.data(), gdi_->bits, outFrame.data.size());
+        prepare(outFrame, r);
+        const uint8_t* src = static_cast<const uint8_t*>(gdi_->bits);
+        const size_t rowBytes = static_cast<size_t>(r.w) * 4;
+        for (int y = 0; y < r.h; ++y) {
+            std::memcpy(outFrame.data.data() + y * rowBytes, src + static_cast<size_t>(y) * w * 4, rowBytes);
+        }
     }
     return ok == TRUE;
 }

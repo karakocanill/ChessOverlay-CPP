@@ -102,6 +102,15 @@ FastPosEval evalFast(StockfishUCI& sf, const std::string& fen, int depth, int mo
     return pe;
 }
 
+// The engine has no move and no score for a mated position, so the result is filled in directly
+FastPosEval matedPosition(bool whiteWon) {
+    FastPosEval pe;
+    pe.isMate = true;
+    pe.whiteMate = whiteWon ? 1 : -1;
+    pe.whiteWinPct = whiteWon ? 100.0 : 0.0;
+    return pe;
+}
+
 } // namespace
 
 PlayerAnalyzer::~PlayerAnalyzer() {
@@ -367,7 +376,9 @@ void PlayerAnalyzer::workerFunc(std::string stockfishPath, std::string username,
                     result_.statusMsg = msgBuf;
                 }
             }
-            evals.push_back(evalFast(sf, pg.plies[pi].afterFen, sfDepth, sfMoveTime, cancelFlag_));
+            const PlyRecord& ply = pg.plies[pi];
+            evals.push_back(ply.isCheckmate() ? matedPosition(ply.isWhite)
+                                              : evalFast(sf, ply.afterFen, sfDepth, sfMoveTime, cancelFlag_));
         }
 
         if (cancelFlag_.load() || static_cast<int>(evals.size()) < nPlies + 1) break;

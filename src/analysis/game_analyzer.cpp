@@ -74,7 +74,29 @@ PosEval evalPosition(StockfishUCI& sf, const std::string& fen, int moveTimeMs, c
         }
     } else if (!res.bestMove.empty()) {
         pe.bestMoveUci = res.bestMove;
+        // No legal move: mate or stalemate. Games recorded from the screen carry no '#' to tell us earlier.
+        BoardState bs;
+        if (res.bestMove == "(none)" && BoardState::fromFen(fen, bs)) {
+            const bool white = bs.sideToMove == 'w';
+            for (int r = 0; r < 8; ++r) {
+                for (int c = 0; c < 8; ++c) {
+                    if (bs.board[r][c] != (white ? 'K' : 'k') || !bs.isSquareAttacked(r, c, white ? 'b' : 'w')) continue;
+                    pe.isMate = true;
+                    pe.whiteMate = white ? -1 : 1;
+                    pe.whiteWinPct = white ? 0.0 : 100.0;
+                }
+            }
+        }
     }
+    return pe;
+}
+
+// The engine has no move and no score for a mated position, so the result is filled in directly
+PosEval matedPosition(bool whiteWon) {
+    PosEval pe;
+    pe.isMate = true;
+    pe.whiteMate = whiteWon ? 1 : -1;
+    pe.whiteWinPct = whiteWon ? 100.0 : 0.0;
     return pe;
 }
 
@@ -149,7 +171,9 @@ void GameAnalyzer::workerFunc(std::string stockfishPath, ParsedGame game, int mo
             result_.currentPly = i + 1;
             result_.statusMsg = "Analiz ediliyor: " + std::to_string(i + 1) + " / " + std::to_string(nPlies);
         }
-        evals.push_back(evalPosition(sf, game.plies[i].afterFen, moveTimeMs, cancelFlag_));
+        const PlyRecord& ply = game.plies[i];
+        evals.push_back(ply.isCheckmate() ? matedPosition(ply.isWhite)
+                                          : evalPosition(sf, ply.afterFen, moveTimeMs, cancelFlag_));
     }
 
     sf.shutdown();
@@ -202,7 +226,9 @@ void GameAnalyzer::workerFunc(std::string stockfishPath, ParsedGame game, int mo
         }
 
         MoveClass cls = MoveClass::Good;
-        if (i < 6 && winDiff <= 2.0) {
+        if (ply.isCheckmate()) {
+            cls = MoveClass::Best;
+        } else if (i < 6 && winDiff <= 2.0) {
             cls = MoveClass::Book;
         } else if (isSacrifice && winDiff <= 2.2 && pWinAfter >= 42.0 &&
                    (ply.uci == before.bestMoveUci || gapToSecond >= 6.0 || i >= 6)) {

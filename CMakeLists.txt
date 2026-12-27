@@ -30,12 +30,17 @@ set(APP_SOURCES
     "src/analysis/chesscom_fetcher.cpp"
     "src/analysis/coach_engine.cpp"
     "src/analysis/game_analyzer.cpp"
+    "src/analysis/live_review.cpp"
+    "src/analysis/move_stabilizer.cpp"
     "src/analysis/player_analyzer.cpp"
     "src/vision/board_detector.cpp"
     "src/vision/piece_recognizer.cpp"
     "src/overlay/dx11_overlay.cpp"
     "src/overlay/fun_games.cpp"
     "src/overlay/hud_renderer.cpp"
+    "src/overlay/hud_shared.cpp"
+    "src/overlay/menu_panel.cpp"
+    "src/overlay/ui_kit.cpp"
 )
 
 add_executable(ChessOverlay ${APP_SOURCES} ${IMGUI_SOURCES})

@@ -29,6 +29,14 @@ struct BoardState {
     static bool isStartingBoard(const char b[8][8]);
     static std::string inferCastlingFromHomeSquares(const char b[8][8]);
 
+    // Plays a move given as "e2e4" / "e7e8q", including castling and en passant.
+    // Only checks that the piece can move that way and that the resulting position is legal.
+    bool afterMove(const std::string& uci, BoardState& out) const;
+    // Explains newBoard as one legal move from prev, or as two when the bot answered before the board was
+    // read again (hasMiddle, middle). Then turn, castling and en passant of next are known for certain.
+    static bool explain(const BoardState& prev, const char newBoard[8][8], BoardState& next,
+                        bool& hasMiddle, BoardState& middle);
+
     bool isSquareAttacked(int r, int c, char byColor) const;
     ValidationResult validateForStockfish() const;
 

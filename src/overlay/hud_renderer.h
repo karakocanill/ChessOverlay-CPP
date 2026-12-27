@@ -3,6 +3,7 @@
 #include "analysis/chesscom_fetcher.h"
 #include "analysis/coach_engine.h"
 #include "analysis/game_analyzer.h"
+#include "analysis/live_review.h"
 #include "analysis/player_analyzer.h"
 #include "chess/board_state.h"
 #include "engine/stockfish_uci.h"
@@ -12,16 +13,17 @@
 
 #include <array>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
-struct ImFont;
+#include "imgui.h"
 
 struct OverlayConfig {
     bool showPanel = true;
     bool antiObs = true;           // F10: WDA_EXCLUDEFROMCAPTURE
     bool showArrows = true;
     bool showEvalBar = true;
+    bool showThreat = true;        // Red arrow: what the opponent does if you ignore it
+    bool showMoveBadge = true;     // Quality badge on the last move
     bool showBoardBounds = false;  // OFF by default so no lock trace remains on screen
 
     bool autoDetectBoard = true;
@@ -70,7 +72,12 @@ struct OverlayStatus {
     PlayerAnalysisResult playerAnalysis;
     void* playerAvatarTex = nullptr;
     int liveRecordedPlies = 0;
+    std::string threatUci;            // Opponent's threat in currentFen, empty when there is none
+    MoveVerdict lastVerdict;
+    double liveAccuracy[2]{};         // [0] black, [1] white
+    int liveGraded[2]{};
     CoachDecision coachDecision;
+    std::vector<PvLine> displayLines; // Stabilized suggestions for arrows and the move list
     std::vector<RemoteGameSummary> fetchedGames;
     bool fetchingGames = false;
     std::string fetchStatus;
@@ -124,20 +131,34 @@ public:
         OverlayActions& actions,
         InteractiveRect& outPanelRect,
         float dpiScale = 1.0f,
-        ImFont* boldFont = nullptr,
         const std::array<void*, 12>& pieceTextures = {}
     );
 
 private:
     void drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus& status, float dt, float dpiScale);
     void drawRegionSelector(OverlayConfig& cfg, OverlayActions& actions, float dpiScale);
-    void drawControlPanel(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions, InteractiveRect& outPanelRect, float dt, float dpiScale, ImFont* boldFont, const std::array<void*, 12>& pieceTextures);
-    void drawConfigTab(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions, float dpiScale);
-    void drawGameReviewTab(const OverlayStatus& status, OverlayActions& actions, float dt, float dpiScale, float panelW, const std::array<void*, 12>& pieceTextures);
+    // Menu panel (menu_panel.cpp)
+    void drawControlPanel(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions, InteractiveRect& outPanelRect, float dt, const std::array<void*, 12>& pieceTextures);
+    void drawRail(ImVec2 pos, float height, const std::array<void*, 12>& pieceTextures);
+    void drawHeader(OverlayConfig& cfg, const OverlayStatus& status, float width);
+    void drawFooter(const OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions, ImVec2 pos, ImVec2 size);
+    void drawLiveHero(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions, const std::array<void*, 12>& pieceTextures);
+    void drawMoveRows(const OverlayConfig& cfg, const OverlayStatus& status, const std::array<void*, 12>& pieceTextures);
+    void drawLivePage(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions, const std::array<void*, 12>& pieceTextures);
+    void drawEnginePage(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions);
+    void drawCoachPage(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions);
+    void drawViewPage(OverlayConfig& cfg, OverlayActions& actions);
+    void drawVisionPage(const OverlayConfig& cfg, const OverlayStatus& status, const std::array<void*, 12>& pieceTextures);
+    void drawProfilesPage(const OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions);
+    void drawReviewPage(const OverlayStatus& status, OverlayActions& actions, float dt, const std::array<void*, 12>& pieceTextures);
+    void drawCareerResult(const OverlayStatus& status, OverlayActions& actions);
+    void drawGameResult(const GameReviewResult& rev, float dt, const std::array<void*, 12>& pieceTextures);
     void drawReviewBoard(const GameReviewResult& review, int plyIndex, bool flipped, float boardPx, float dt, float dpiScale, const std::array<void*, 12>& pieceTextures);
-    bool animatedToggle(const char* strId, const char* label, bool* v, float dt, float dpiScale);
-    void drawMiniBoard(const OverlayStatus& status, bool flipped, float boardPx);
-    void drawCoachTab(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions, float dt, float dpiScale, float panelW);
+
+    int page_ = 0;
+    bool compact_ = false;
+    bool sizeChanged_ = false;
+    float compactHeight_ = 300.0f;
 
     bool dragging_ = false;
     float dragStartX_ = 0.0f;
@@ -148,10 +169,11 @@ private:
     float panelAnim_ = 1.0f;
     float displayedWhiteFrac_ = 0.5f;
     float pulseClock_ = 0.0f;
-    std::unordered_map<std::string, float> toggleAnims_;
+    std::string shownArrows_;  // Position the arrows on screen belong to
+    float arrowFade_ = 1.0f;
 
     // Config tab input buffer
-    char profileNameBuf_[64] = "400_elo";
+    char profileNameBuf_[64] = "";
 
     // Game Review UI state
     int reviewSourceMode_ = 0; // 0=URL, 1=Son Maçlar, 2=Oyuncu Genel Analizi

@@ -1,6 +1,8 @@
 #include "analysis/chesscom_fetcher.h"
 #include "analysis/coach_engine.h"
 #include "analysis/game_analyzer.h"
+#include "analysis/live_review.h"
+#include "analysis/move_stabilizer.h"
 #include "analysis/player_analyzer.h"
 #include "capture/screen_capture.h"
 #include "chess/board_state.h"
@@ -23,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
@@ -78,26 +81,79 @@ std::string findConfigsDir() {
     return (exeDir / "configs").string();
 }
 
+// The engine always runs at full strength: Stockfish's own Elo/Skill options pick a random weaker
+// move on every search, which made arrows jump. MoveStabilizer handles the Elo level instead.
+int overlayMultiPV(const OverlayConfig& cfg) {
+    if (cfg.coachMode) return 8;
+    if (cfg.targetElo >= 3000) return std::min(10, cfg.arrowCount + 2); // Spares keep near-equal moves tracked
+    return std::max(8, cfg.arrowCount);
+}
+
 void configureStockfishForOverlay(StockfishUCI& sf, const OverlayConfig& cfg) {
-    if (cfg.coachMode) {
-        int hw = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
-        int optThreads = std::clamp(hw - 4, 4, 16);
-        if (hw <= 4) optThreads = hw;
-        sf.configure(optThreads, 1024, false, 3000, 20, 8, 10);
-    } else {
-        sf.configureByElo(cfg.targetElo, cfg.arrowCount);
+    sf.configure(StockfishUCI::recommendedThreads(), 256, false, 3000, 20, overlayMultiPV(cfg), 10);
+}
+
+// At full strength arrows appear while the search still runs, so it may take longer.
+// Below that the move is only picked at the end, and picking a level-appropriate one needs no extra depth.
+int searchTimeMs(const OverlayConfig& cfg) {
+    return (!cfg.coachMode && cfg.targetElo >= 3000) ? 600 : 300;
+}
+
+// The side the suggestions are for; 0 when both sides get them
+char mySideOf(const OverlayConfig& cfg) {
+    switch (cfg.myColor) {
+        case 0:  return cfg.flipped ? 'b' : 'w';
+        case 1:  return 'w';
+        case 2:  return 'b';
+        default: return 0;
     }
 }
 
-void triggerStockfishAnalyze(StockfishUCI& sf, const std::string& fen, const OverlayConfig& cfg) {
-    if (fen.empty()) return;
-    if (cfg.coachMode) {
-        sf.analyzeFen(fen, 17, 380, false);
-        return;
+// The position as if the side to move passed: the engine's best move there is the opponent's threat.
+std::string passedFen(const BoardState& st) {
+    BoardState p = st;
+    p.sideToMove = (st.sideToMove == 'w') ? 'b' : 'w';
+    p.epSquare = "-";
+    return p.validateForStockfish().valid ? p.toFen() : std::string(); // Invalid while in check
+}
+
+// Empty unless ignoring the move would really hurt. Both results are from their own side's view.
+std::string seriousThreat(const AnalysisResult& mine, const AnalysisResult& theirs) {
+    if (mine.lines.empty() || theirs.lines.empty()) return "";
+    const PvLine& threat = theirs.lines.front();
+    const PvLine& best = mine.lines.front();
+    if (best.isMate && best.mateIn > 0) return "";
+    if (threat.isMate) return threat.mateIn > 0 ? threat.uciMove : "";
+    if (best.isMate) return "";
+    return best.scoreCp + threat.scoreCp >= 200 ? threat.uciMove : ""; // A tempo alone is worth well under a pawn
+}
+
+CaptureRegion boardRegion(const BoardRect& r) {
+    constexpr int kMargin = 4;
+    return {r.x - kMargin, r.y - kMargin, r.size + 2 * kMargin, r.size + 2 * kMargin};
+}
+
+// Cuts the board out of a full-screen frame, matching what capture() returns for the same region
+void cropFrame(FrameBGRA& f, CaptureRegion r) {
+    const int x0 = std::max(r.x, f.originX), y0 = std::max(r.y, f.originY);
+    const int x1 = std::min(r.x + r.w, f.originX + f.width), y1 = std::min(r.y + r.h, f.originY + f.height);
+    if (x1 <= x0 || y1 <= y0 || (x1 - x0 == f.width && y1 - y0 == f.height)) return;
+    FrameBGRA out;
+    out.width = x1 - x0;
+    out.height = y1 - y0;
+    out.originX = x0;
+    out.originY = y0;
+    out.data.resize(static_cast<size_t>(out.width) * out.height * 4);
+    for (int y = 0; y < out.height; ++y) {
+        const size_t src = (static_cast<size_t>(y0 - f.originY + y) * f.width + (x0 - f.originX)) * 4;
+        std::memcpy(out.data.data() + static_cast<size_t>(y) * out.width * 4, f.data.data() + src, static_cast<size_t>(out.width) * 4);
     }
-    int depth = StockfishUCI::recommendedDepthForElo(cfg.targetElo);
-    int moveTimeMs = StockfishUCI::recommendedMoveTimeMs(cfg.targetElo, cfg.arrowCount);
-    sf.analyzeFen(fen, depth, moveTimeMs, false);
+    f = std::move(out);
+}
+
+void triggerStockfishAnalyze(StockfishUCI& sf, const std::string& fen, const OverlayConfig& cfg, bool useCache = true) {
+    if (fen.empty()) return;
+    sf.analyzeFen(fen, 18, searchTimeMs(cfg), false, useCache);
 }
 
 void initLiveGameFromState(ParsedGame& game, const BoardState& st, bool flipped) {
@@ -159,7 +215,16 @@ void recordLivePly(const BoardState& prev, const BoardState& next, ParsedGame& g
             san += dstSq;
         }
     } else {
-        return;
+        // En passant: the captured pawn stood on another square than the one moved to
+        for (const auto& d : diffs) {
+            if (d.b == '.' && std::tolower(static_cast<unsigned char>(d.a)) == 'p') { tr = d.r; tc = d.c; movedP = d.a; }
+        }
+        for (const auto& d : diffs) {
+            if (movedP != '.' && d.a == '.' && d.b == movedP) { fr = d.r; fc = d.c; }
+            else if (d.a == '.') capP = d.b;
+        }
+        if (fr < 0 || tr < 0 || std::tolower(static_cast<unsigned char>(capP)) != 'p') return;
+        san = std::string{static_cast<char>('a' + fc), 'x', static_cast<char>('a' + tc), static_cast<char>('8' - tr)};
     }
 
     PlyRecord rec;
@@ -721,7 +786,8 @@ int runSelfTest() {
         }
         if (!rev.complete || rev.moves.size() != 7 || rev.whiteAccuracy <= 0.0 ||
             rev.moves[5].classification != MoveClass::Blunder ||
-            rev.moves[6].classification != MoveClass::Best) {
+            rev.moves[6].classification != MoveClass::Best ||
+            rev.moves[6].accuracy < 99.0 || rev.moves[6].winPctAfter < 100.0) {
             std::cerr << "[FAIL] GameAnalyzer Scholar's Mate test failed. complete=" << rev.complete
                       << " moves=" << rev.moves.size()
                       << " wAcc=" << rev.whiteAccuracy << "\n";
@@ -799,6 +865,160 @@ int runSelfTest() {
         std::cout << "[PASS] CoachEngine: safe=" << cd.recommendedUci
                   << " hiddenSharp=" << cd.hiddenBestUci
                   << " warning='" << cd.threatWarning << "'\n";
+    }
+
+    // 13. MoveStabilizer: calm arrows, fixed Elo pick, coach lock
+    {
+        const std::string fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+        auto mk = [&](uint64_t id, bool done, std::vector<std::pair<std::string, int>> mv) {
+            AnalysisResult r;
+            r.fen = fen; r.searchId = id; r.complete = done; r.searching = !done; r.maxDepth = 14;
+            for (auto& [uci, cp] : mv) {
+                PvLine l; l.uciMove = uci; l.scoreCp = cp; l.rank = static_cast<int>(r.lines.size()) + 1;
+                r.lines.push_back(l);
+            }
+            return r;
+        };
+        auto fail = [](const char* what) { std::cerr << "[FAIL] MoveStabilizer: " << what << "\n"; return 1; };
+
+        MoveStabilizer st;
+        if (st.update(fen, mk(1, false, {{"e2e4", 30}, {"d2d4", 28}, {"g1f3", 20}}), 3000, 2)[0].uciMove != "e2e4") return fail("initial #1");
+        auto close = st.update(fen, mk(1, false, {{"d2d4", 35}, {"e2e4", 30}, {"g1f3", 29}}), 3000, 2);
+        if (close.size() != 2 || close[0].uciMove != "e2e4" || close[1].uciMove != "d2d4") return fail("near-equal moves must not swap");
+        if (st.update(fen, mk(1, true, {{"d2d4", 90}, {"e2e4", 30}, {"g1f3", 29}}), 3000, 2)[0].uciMove != "d2d4") return fail("clearly better move must take over");
+
+        MoveStabilizer lv;
+        if (!lv.update(fen, mk(1, false, {{"e2e4", 30}, {"a2a3", -40}}), 750, 1).empty()) return fail("Elo pick shown before search end");
+        const std::string pick = lv.update(fen, mk(1, true, {{"e2e4", 30}, {"g1f3", 5}, {"a2a3", -40}, {"f2f3", -100}, {"g2g4", -900}}), 750, 1)[0].uciMove;
+        if (pick == "g2g4") return fail("Elo pick exceeded the allowed loss");
+        for (uint64_t id = 2; id < 10; ++id) {
+            const int d = (id % 2) ? 12 : -12;
+            if (lv.update(fen, mk(id, true, {{"g1f3", 5 + d}, {"e2e4", 30}, {"f2f3", -100 + d}, {"a2a3", -40 - d}}), 750, 1)[0].uciMove != pick) return fail("Elo pick changed on re-search");
+        }
+
+        if (lv.update(fen, mk(10, true, {{"b1c3", 28}, {"d2d4", 25}}), 750, 1)[0].uciMove != pick) return fail("Elo pick lost when it left the top lines");
+
+        MoveStabilizer co;
+        if (co.updateCoach(fen, mk(1, false, {{"e2e4", 30}, {"d2d4", 28}}), 550, 52.0, false).active) return fail("coach decided before search end");
+        const std::string cm = co.updateCoach(fen, mk(1, true, {{"e2e4", 30}, {"d2d4", 28}}), 550, 52.0, false).recommendedUci;
+        if (cm.empty() || co.updateCoach(fen, mk(2, true, {{"d2d4", 31}, {"e2e4", 29}}), 550, 52.0, false).recommendedUci != cm) return fail("coach move changed on re-search");
+        std::cout << "[PASS] MoveStabilizer: calm order, fixed 750-Elo pick=" << pick << ", coach lock=" << cm << "\n";
+    }
+
+    // 14. A reply that interrupts the running search must still end with arrows for the new position
+    {
+        StockfishUCI eng;
+        if (!eng.start(sfPath)) {
+            std::cerr << "[FAIL] Interrupted search: engine did not start\n";
+            return 1;
+        }
+        eng.configure(2, 64, false, 3000, 20, 8, 10);
+        const std::string fens[2] = {
+            "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2",
+            "r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3"
+        };
+        for (int i = 0; i < 6; ++i) {
+            eng.analyzeFen(fens[i % 2], 18, 400, false, false);
+            std::this_thread::sleep_for(std::chrono::milliseconds(60 + 40 * i));
+            const std::string& next = fens[(i + 1) % 2];
+            eng.analyzeFen(next, 18, 200, false, false);
+            AnalysisResult r;
+            for (int t = 0; t < 200; ++t) {
+                r = eng.getResult();
+                if (!r.searching) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            MoveStabilizer st;
+            if (!r.complete || r.fen != next || st.update(next, r, 750, 3).size() != 3) {
+                std::cerr << "[FAIL] Interrupted search left no arrows (round " << i << ")\n";
+                return 1;
+            }
+        }
+        std::cout << "[PASS] Interrupted search still gives arrows for the new position\n";
+    }
+
+    // 15. An interrupted search followed by a known position, and searching ahead in the background
+    {
+        StockfishUCI eng;
+        auto fail = [](const char* what) { std::cerr << "[FAIL] Search ahead: " << what << "\n"; return 1; };
+        if (!eng.start(sfPath)) return fail("engine did not start");
+        eng.configure(2, 64, false, 3000, 20, 8, 10);
+        auto wait = [&](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
+        BoardState st = BoardState::startingPosition(), after, reply;
+        if (!st.afterMove("e2e4", after) || !after.afterMove("e7e5", reply)) return fail("could not play e4 e5");
+        const std::string a = st.toFen(), b = after.toFen(), c = reply.toFen();
+        eng.analyzeFen(a, 18, 80, false, true);
+        for (int t = 0; t < 200 && eng.getResult().searching; ++t) wait(5);
+        for (int i = 0; i < 5; ++i) {
+            eng.analyzeFen(b, 18, 400, false, false);
+            wait(40);
+            eng.analyzeFen(a, 18, 80, false, true);
+            wait(40);
+            AnalysisResult r = eng.getResult();
+            if (r.fen != a || !r.complete || r.lines.empty()) return fail("known position lost its result");
+        }
+        for (int t = 0; t < 200 && !eng.analyzeBackground(c, 100); ++t) wait(5);
+        wait(20);
+        if (eng.getResult().fen != a || !eng.getResult().complete) return fail("background search replaced the shown result");
+        AnalysisResult ready;
+        for (int t = 0; t < 200 && !eng.cachedResult(c, ready); ++t) wait(5);
+        eng.analyzeFen(c, 18, 400, false, true);
+        if (!eng.getResult().complete || eng.getResult().lines.size() != 8) return fail("prepared answer was not instant");
+        eng.configure(2, 64, false, 3000, 20, 8, 10);
+        if (!eng.cachedResult(c, ready)) return fail("unchanged settings wiped the prepared answers");
+        std::cout << "[PASS] Known positions keep their result, prepared answers are instant\n";
+    }
+
+    // 16. Two moves in one jump, special moves and live grading
+    {
+        auto fail = [](const char* what) { std::cerr << "[FAIL] Live game: " << what << "\n"; return 1; };
+        struct Pair { const char* fen; const char* m1; const char* m2; };
+        const Pair pairs[] = {
+            {"rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1", "e2e4", "e7e5"},
+            {"rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", "e4d5", "d8d5"},          // recapture on one square
+            {"r3k2r/pppq1ppp/8/8/8/8/PPPQ1PPP/R3K2R w KQkq - 0 1", "e1g1", "e8c8"},                      // both castle
+            {"rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 3", "d4e3", "f2e3"}             // en passant
+        };
+        for (const auto& p : pairs) {
+            BoardState s0, s1, s2, mid, end;
+            bool two = false;
+            BoardState::fromFen(p.fen, s0);
+            if (!s0.afterMove(p.m1, s1) || !s1.afterMove(p.m2, s2)) return fail(p.fen);
+            if (!BoardState::explain(s0, s2.board, end, two, mid) || !two || mid.toFen() != s1.toFen() || end.toFen() != s2.toFen()) return fail(p.m1);
+            if (!BoardState::explain(s0, s1.board, end, two, mid) || two || end.toFen() != s1.toFen()) return fail("single move not explained");
+            ParsedGame g;
+            recordLivePly(s0, s1, g);
+            recordLivePly(s1, s2, g);
+            if (g.plies.size() != 2 || g.plies[0].uci != p.m1 || g.plies[1].uci != p.m2) return fail("recorded moves differ");
+        }
+        BoardState s, n;
+        BoardState::fromFen("4k3/P7/8/8/8/8/8/R3K3 w - - 0 1", s);
+        if (!s.afterMove("a7a8n", n) || n.board[0][0] != 'N') return fail("promotion");
+        if (s.afterMove("e1c1", n) || s.afterMove("a1a8", n) || s.afterMove("e8e7", n)) return fail("illegal move accepted");
+
+        ParsedGame g;
+        BoardState s0 = BoardState::startingPosition(), s1;
+        s0.afterMove("g2g4", s1);
+        recordLivePly(s0, s1, g);
+        LiveReview rev;
+        rev.addMove(g.plies[0]);
+        const LiveReview::Lookup look = [&](const std::string& f, AnalysisResult& r) {
+            PvLine l;
+            l.uciMove = f == s0.toFen() ? "e2e4" : "d7d5";
+            l.scoreCp = f == s0.toFen() ? 30 : 150;
+            r.lines = {l};
+            return true;
+        };
+        if (!rev.update(look) || rev.last().cls != MoveClass::Mistake || rev.gradedMoves(true) != 1 || rev.gradedMoves(false) != 0) return fail("grading");
+
+        AnalysisResult mine, theirs;
+        PvLine m, t;
+        m.uciMove = "a2a3"; m.scoreCp = 20; t.uciMove = "h4e1"; t.scoreCp = 60;
+        mine.lines = {m}; theirs.lines = {t};
+        if (!seriousThreat(mine, theirs).empty()) return fail("a mere tempo shown as a threat");
+        theirs.lines[0].scoreCp = 480;
+        if (seriousThreat(mine, theirs) != "h4e1") return fail("threat missed");
+        std::cout << "[PASS] Live game: double moves split, special moves, grading and threats\n";
     }
 
     std::cout << "=== ALL SELF-TESTS PASSED ===\n";
@@ -912,6 +1132,15 @@ int main(int argc, char** argv) {
         }
     }
 
+    // A second copy would draw its arrows over the first and share the processor with it.
+    // Opening the program again just brings up the menu of the one that runs.
+    HANDLE showMenuEvent = CreateEventW(nullptr, FALSE, FALSE, L"Local\\ChessOverlayShowMenu");
+    if (showMenuEvent && GetLastError() == ERROR_ALREADY_EXISTS) {
+        SetEvent(showMenuEvent);
+        CloseHandle(showMenuEvent);
+        return 0;
+    }
+
     std::string sfPath = findStockfishPath();
     if (sfPath.empty()) {
         MessageBoxA(nullptr, "stockfish.exe bulunamadi! bin/stockfish.exe dosyasinin yaninda oldugundan emin olun.",
@@ -1005,6 +1234,7 @@ int main(int argc, char** argv) {
     sharedLiveGame.black = "Siyah";
 
     std::thread visionThread([&]() {
+        using loopClock = std::chrono::steady_clock;
         BoardDetector detector;
         PieceRecognizer recognizer;
         if (!piecesDir.empty()) {
@@ -1027,6 +1257,33 @@ int main(int argc, char** argv) {
         auto lastDetectTry = std::chrono::steady_clock::now() - std::chrono::seconds(10);
         auto lastTick = std::chrono::steady_clock::now();
         float smoothHz = 0.0f;
+        LiveReview review;
+        std::deque<std::string> ahead;   // Positions worth searching while the engine is idle
+        uint64_t plannedFor = 0;
+        AnalysisResult live;             // Engine result for the position on the board
+        uint64_t liveRev = ~0ull;
+        std::string threatUci;
+        int badReads = 0;
+        auto retryAt = loopClock::now();
+        auto changeSince = loopClock::now();
+        auto healAt = loopClock::now();
+        std::string healedFen;
+        int healTries = 0;
+        const LiveReview::Lookup lookup = [&](const std::string& fen, AnalysisResult& out) {
+            return stockfish.cachedResult(fen, out);
+        };
+        auto recordPly = [&](const BoardState& from, const BoardState& to) {
+            const size_t had = liveGame.plies.size();
+            BoardState next, middle;
+            bool two = false;
+            if (BoardState::explain(from, to.board, next, two, middle) && two) {
+                recordLivePly(from, middle, liveGame);
+                recordLivePly(middle, to, liveGame);
+            } else {
+                recordLivePly(from, to, liveGame);
+            }
+            for (size_t i = had; i < liveGame.plies.size(); ++i) review.addMove(liveGame.plies[i]);
+        };
         std::string eventMsg = "Tahta araniyor...";
         BoardState::ValidationResult lastValidation{false, ""};
         char previewBoard[8][8]{};
@@ -1047,12 +1304,29 @@ int main(int argc, char** argv) {
                 localCfg = sharedCfg;
             }
 
-            bool captured = capture.capture(frame);
+            // Once the board is known only its own rectangle is read. While it is being looked for,
+            // the full screen is read just as often as it is searched.
+            const bool boardJob = manualRectCommitted.load() || rescanRequested.load();
+            const bool searchDue = !lockedRect.valid && loopStart - lastDetectTry >= std::chrono::milliseconds(350);
+            bool captured = false;
+            if (lockedRect.valid && !boardJob) captured = capture.capture(frame, boardRegion(lockedRect));
+            else if (manualRectCommitted.load() && !rescanRequested.load()) {
+                BoardRect around = pendingManualRect; // Enough room for snapToGrid; leaves the menu and dimming out
+                around.x -= 60;
+                around.y -= 60;
+                around.size += 120;
+                captured = capture.capture(frame, boardRegion(around));
+            }
+            else if (boardJob || (searchDue && localCfg.autoDetectBoard)) captured = capture.capture(frame);
 
             if (manualRectCommitted.exchange(false)) {
                 BoardRect chosen = pendingManualRect;
                 if (localCfg.snapManualSelection && captured && !frame.empty()) {
-                    chosen = detector.snapToGrid(frame, pendingManualRect);
+                    chosen.x -= frame.originX;
+                    chosen.y -= frame.originY;
+                    chosen = detector.snapToGrid(frame, chosen);
+                    chosen.x += frame.originX;
+                    chosen.y += frame.originY;
                 }
                 lockedRect = chosen;
                 boardVisible = true;
@@ -1110,6 +1384,7 @@ int main(int argc, char** argv) {
 
             if (resetLiveGameRequested.exchange(false)) {
                 initLiveGameFromState(liveGame, boardState, localCfg.flipped);
+                review.reset();
                 std::lock_guard<std::mutex> glock(liveGameMutex);
                 sharedLiveGame = liveGame;
             }
@@ -1134,13 +1409,17 @@ int main(int argc, char** argv) {
                 }
 
                 if (lockedRect.valid) {
+                    cropFrame(frame, boardRegion(lockedRect));
+                    BoardRect view = lockedRect; // The board inside the captured frame
+                    view.x -= frame.originX;
+                    view.y -= frame.originY;
                     double sqDiff = (prevFrame.empty() || prevFrame.width != frame.width || prevFrame.height != frame.height)
                         ? 100.0
-                        : PieceRecognizer::maxSquareDiff(prevFrame, frame, lockedRect);
+                        : PieceRecognizer::maxSquareDiff(prevFrame, frame, view);
 
                     if (++presenceTickCounter >= 4 || sqDiff > 8.0) {
                         presenceTickCounter = 0;
-                        if (!BoardDetector::isBoardPresent(frame, lockedRect)) {
+                        if (!BoardDetector::isBoardPresent(frame, view)) {
                             ++missingBoardTicks;
                             if (missingBoardTicks >= 3) {
                                 boardVisible = false;
@@ -1164,11 +1443,13 @@ int main(int argc, char** argv) {
                         }
                     }
 
-                    if (lockedRect.valid && boardVisible) {
+                    // Something else is where the board was: reading it would only produce a nonsense position
+                    if (lockedRect.valid && boardVisible && missingBoardTicks == 0) {
                         bool forceManualReanalyze = manualAnalyzeRequested.exchange(false);
                         bool lbuttonDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
                         bool shouldRecognize = false;
 
+                        if (!hadChange || lbuttonDown) changeSince = loopStart;
                         if (lbuttonDown) {
                             hadChange = true;
                             stableCount = 0;
@@ -1188,12 +1469,23 @@ int main(int argc, char** argv) {
                                     stableCount = 0;
                                 }
                             } else if (!lastSettledFrame.empty() &&
-                                       PieceRecognizer::maxSquareDiff(lastSettledFrame, frame, lockedRect) > 8.5) {
+                                       PieceRecognizer::maxSquareDiff(lastSettledFrame, frame, view) > 8.5) {
                                 // Catch slow slide animations or missed frame transitions once settled
                                 shouldRecognize = true;
                             }
                         }
                         prevFrame = frame;
+                        if (!lbuttonDown && !shouldRecognize) {
+                            if (hadChange && loopStart - changeSince > std::chrono::milliseconds(900)) {
+                                // Something on the board never stops moving; do not wait for it forever
+                                shouldRecognize = true;
+                                changeSince = loopStart;
+                            } else if (!hadChange && badReads > 0 && loopStart >= retryAt) {
+                                // A misread board used to stay wrong until the next move. Read it again from scratch.
+                                shouldRecognize = true;
+                                lastSettledFrame = FrameBGRA{};
+                            }
+                        }
 
                     if (toggleSideRequested.exchange(false) && hasBoardState) {
                         boardState.sideToMove = (boardState.sideToMove == 'w') ? 'b' : 'w';
@@ -1220,11 +1512,11 @@ int main(int argc, char** argv) {
                         if (hasBoardState && recognizer.isCalibrated() && !lastSettledFrame.empty()) {
                             bool occ[8][8]{};
                             std::vector<std::pair<int, int>> changed;
-                            recognizer.detectOccupancyAndChanges(lastSettledFrame, frame, lockedRect, flipped, occ, changed);
+                            recognizer.detectOccupancyAndChanges(lastSettledFrame, frame, view, flipped, occ, changed);
 
                             if (changed.size() >= 2 && changed.size() <= 4) {
                                 char rec[8][8]{};
-                                recognizer.recognize(frame, lockedRect, flipped, false, rec);
+                                recognizer.recognize(frame, view, flipped, false, rec);
                                 BoardState nextState;
                                 if (BoardState::inferMoveFromChangedSquares(boardState, changed, occ, rec, nextState)) {
                                     // Strictly verify all 64 squares against live occupancy so ghost pieces never accumulate
@@ -1238,14 +1530,8 @@ int main(int argc, char** argv) {
                                         }
                                     }
                                     if (occMatch) {
-                                        char hlSide = recognizer.detectSideToMoveFromHighlight(frame, lockedRect, flipped);
-                                        if (hlSide == 'w' || hlSide == 'b') {
-                                            BoardState hlNext = nextState;
-                                            hlNext.sideToMove = hlSide;
-                                            if (hlNext.validateForStockfish().valid) {
-                                                nextState = hlNext;
-                                            }
-                                        }
+                                        // Whose turn it is follows from who moved. The highlight colours are only a
+                                        // guess and used to overrule this, leaving arrows up on the bot's turn.
                                         BoardState prevTracked = boardState;
                                         boardState = nextState;
                                         boardState.flipped = flipped;
@@ -1256,9 +1542,10 @@ int main(int argc, char** argv) {
                                         eventMsg = "Hamle algilandi ve analiz ediliyor";
                                         if (BoardState::isStartingBoard(boardState.board) || !liveGameActive) {
                                             initLiveGameFromState(liveGame, boardState, flipped);
+                                            review.reset();
                                             liveGameActive = true;
                                         } else {
-                                            recordLivePly(prevTracked, boardState, liveGame);
+                                            recordPly(prevTracked, boardState);
                                         }
                                     }
                                 }
@@ -1269,7 +1556,7 @@ int main(int argc, char** argv) {
 
                         if (!handledByHybrid) {
                             char grid[8][8]{};
-                            if (recognizer.recognize(frame, lockedRect, flipped, localCfg.autoFlip, grid)) {
+                            if (recognizer.recognize(frame, view, flipped, localCfg.autoFlip, grid)) {
                                 if (flipped != localCfg.flipped) {
                                     std::lock_guard<std::mutex> lock(stateMutex);
                                     sharedCfg.flipped = flipped;
@@ -1279,6 +1566,7 @@ int main(int argc, char** argv) {
                                 std::memcpy(previewBoard, grid, sizeof(previewBoard));
                                 BoardState candidate;
                                 bool updated = false;
+                                bool turnKnown = false;
                                 if (!hasBoardState) {
                                     std::memcpy(candidate.board, grid, sizeof(grid));
                                     candidate.sideToMove = 'w';
@@ -1289,12 +1577,16 @@ int main(int argc, char** argv) {
                                     candidate.flipped = flipped;
                                     updated = true;
                                 } else {
-                                    updated = BoardState::inferTransition(boardState, grid, candidate);
+                                    BoardState middle;
+                                    bool two = false;
+                                    turnKnown = !BoardState::isStartingBoard(grid) &&
+                                                BoardState::explain(boardState, grid, candidate, two, middle);
+                                    updated = turnKnown || BoardState::inferTransition(boardState, grid, candidate);
                                     candidate.flipped = flipped;
                                 }
 
                                 if (updated) {
-                                    char hlSide = recognizer.detectSideToMoveFromHighlight(frame, lockedRect, flipped);
+                                    char hlSide = turnKnown ? 0 : recognizer.detectSideToMoveFromHighlight(frame, view, flipped);
                                     if (hlSide == 'w' || hlSide == 'b') {
                                         BoardState hlCand = candidate;
                                         hlCand.sideToMove = hlSide;
@@ -1327,15 +1619,12 @@ int main(int argc, char** argv) {
                                             : "Pozisyon PNG bankasi ile okundu";
                                         if (BoardState::isStartingBoard(boardState.board) || !liveGameActive || !wasValidBefore) {
                                             initLiveGameFromState(liveGame, boardState, flipped);
+                                            review.reset();
                                             liveGameActive = true;
                                         } else if (!prevTracked.samePieces(boardState.board)) {
-                                            recordLivePly(prevTracked, boardState, liveGame);
+                                            recordPly(prevTracked, boardState);
                                         }
                                     } else {
-                                        if (!hasBoardState) {
-                                            boardState = candidate;
-                                            hasBoardState = true;
-                                        }
                                         eventMsg = "Okuma dogrulanamadi: " + val.reason;
                                     }
                                 }
@@ -1344,6 +1633,12 @@ int main(int argc, char** argv) {
 
                         // Always settle the reference frame after a recognition pass so static boards never spin in a loop.
                         lastSettledFrame = frame;
+                        if (lastValidation.valid) {
+                            badReads = 0;
+                        } else {
+                            ++badReads;
+                            retryAt = loopStart + std::chrono::milliseconds(std::min(1500, 200 * badReads));
+                        }
 
                         if (fenChanged && lastValidation.valid) {
                             std::string newFen = boardState.toFen();
@@ -1355,6 +1650,61 @@ int main(int argc, char** argv) {
                     }
                     }
                 }
+            }
+
+            if (hasBoardState && boardVisible && lastValidation.valid) {
+                const std::string fen = boardState.toFen();
+                if (!stockfish.covers(fen)) {
+                    // Whatever interrupted this search (settings, engine restart), the board must not stay without arrows
+                    if (healedFen != fen) {
+                        healedFen = fen;
+                        healTries = 0;
+                        healAt = loopStart + std::chrono::milliseconds(250);
+                    } else if (healTries < 3 && loopStart >= healAt) {
+                        ++healTries;
+                        healAt = loopStart + std::chrono::milliseconds(1000);
+                        triggerStockfishAnalyze(stockfish, fen, localCfg);
+                        lastAnalyzedFen = fen;
+                    }
+                } else {
+                    healedFen.clear();
+                }
+
+                if (const uint64_t rev = stockfish.revision(); rev != liveRev) {
+                    liveRev = rev;
+                    live = stockfish.getResult();
+                }
+                if (live.fen != fen || !live.complete) {
+                    ahead.clear();
+                    threatUci.clear();
+                } else {
+                    const char me = mySideOf(localCfg);
+                    const bool myTurn = me == 0 || me == boardState.sideToMove;
+                    const std::string passed = (myTurn && localCfg.showThreat) ? passedFen(boardState) : std::string();
+                    if (plannedFor != live.searchId) {
+                        // The engine is free now. Prepare the threat and the answers to every likely move,
+                        // so that the next arrows are ready the moment that move is played.
+                        plannedFor = live.searchId;
+                        ahead.clear();
+                        for (const auto& need : review.missing(lookup)) ahead.push_back(need);
+                        if (!passed.empty()) ahead.push_back(passed);
+                        size_t replies = myTurn ? 3 : 8;
+                        for (const auto& line : live.lines) {
+                            BoardState next;
+                            if (replies == 0) break;
+                            if (boardState.afterMove(line.uciMove, next)) {
+                                ahead.push_back(next.toFen());
+                                --replies;
+                            }
+                        }
+                    }
+                    if (!ahead.empty() && stockfish.analyzeBackground(ahead.front(), searchTimeMs(localCfg))) ahead.pop_front();
+                    AnalysisResult theirs;
+                    threatUci = (!passed.empty() && lookup(passed, theirs)) ? seriousThreat(live, theirs) : std::string();
+                }
+                review.update(lookup);
+            } else {
+                threatUci.clear();
             }
 
             {
@@ -1378,13 +1728,20 @@ int main(int argc, char** argv) {
                 sharedStatus.fenError = lastValidation.reason;
                 sharedStatus.lastEventMsg = eventMsg;
                 std::memcpy(sharedStatus.detectedBoard, previewBoard, sizeof(previewBoard));
-                if (hasBoardState) {
-                    sharedStatus.currentFen = boardState.toFen();
-                    sharedStatus.sideToMove = boardState.sideToMove;
+                sharedStatus.currentFen = hasBoardState ? boardState.toFen() : std::string(); // Never arrows for an old board
+                if (hasBoardState) sharedStatus.sideToMove = boardState.sideToMove;
+                sharedStatus.threatUci = threatUci;
+                sharedStatus.lastVerdict = review.last();
+                for (int c = 0; c < 2; ++c) {
+                    sharedStatus.liveAccuracy[c] = review.accuracy(c == 1);
+                    sharedStatus.liveGraded[c] = review.gradedMoves(c == 1);
                 }
             }
 
-            std::this_thread::sleep_for(std::chrono::milliseconds(35));
+            // A steady beat: the time spent reading counts, so a slow capture does not add to the wait
+            const auto spent = loopClock::now() - loopStart;
+            const auto beat = std::chrono::milliseconds(lockedRect.valid ? 32 : 60);
+            std::this_thread::sleep_for(std::max<loopClock::duration>(std::chrono::milliseconds(6), beat - spent));
         }
     });
 
@@ -1400,9 +1757,16 @@ int main(int argc, char** argv) {
     std::string fetchErrorMsg;
 
     HudRenderer hud;
+    MoveStabilizer stabilizer;
     HotkeyEdge hkInsert, hkF9, hkF8, hkF7, hkF6, hkF5, hkEnter, hkF3, hkF10, hkF11;
 
+    OverlayStatus frameStatus;
+    uint64_t uiRev = ~0ull;
     while (overlay.beginFrame()) {
+        if (showMenuEvent && WaitForSingleObject(showMenuEvent, 0) == WAIT_OBJECT_0) {
+            std::lock_guard<std::mutex> lock(stateMutex);
+            sharedCfg.showPanel = true;
+        }
         if (hkInsert.pressed(VK_INSERT) || hkF9.pressed(VK_F9)) {
             std::lock_guard<std::mutex> lock(stateMutex);
             sharedCfg.showPanel = !sharedCfg.showPanel;
@@ -1471,12 +1835,20 @@ int main(int argc, char** argv) {
         }
 
         OverlayConfig frameCfg;
-        OverlayStatus frameStatus;
         {
+            // The large results only change now and then; keep them instead of copying them every frame
+            AnalysisResult analysis = std::move(frameStatus.analysis);
+            GameReviewResult gameReview = std::move(frameStatus.gameReview);
+            PlayerAnalysisResult playerAnalysis = std::move(frameStatus.playerAnalysis);
             std::lock_guard<std::mutex> lock(stateMutex);
             frameCfg = sharedCfg;
             frameStatus = sharedStatus;
+            frameStatus.analysis = std::move(analysis);
+            frameStatus.gameReview = std::move(gameReview);
+            frameStatus.playerAnalysis = std::move(playerAnalysis);
         }
+        const bool flippedBefore = frameCfg.flipped;
+        const bool autoFlipBefore = frameCfg.autoFlip;
         {
             std::lock_guard<std::mutex> flock(fetchMutex);
             frameStatus.fetchingGames = fetchingGamesFlag;
@@ -1484,9 +1856,14 @@ int main(int argc, char** argv) {
             frameStatus.fetchStatus = fetchStatusMsg;
             frameStatus.fetchError = fetchErrorMsg;
         }
-        frameStatus.analysis = stockfish.getResult();
-        frameStatus.gameReview = gameAnalyzer.getResult();
-        frameStatus.playerAnalysis = playerAnalyzer.getResult();
+        if (const uint64_t rev = stockfish.revision(); rev != uiRev) {
+            uiRev = rev;
+            frameStatus.analysis = stockfish.getResult();
+        }
+        if (frameCfg.showPanel || coachCalibrationPending) {
+            frameStatus.gameReview = gameAnalyzer.getResult();
+            frameStatus.playerAnalysis = playerAnalyzer.getResult();
+        }
         if (frameStatus.playerAnalysis.avatarRevision != uploadedAvatarRev) {
             uploadedAvatarRev = frameStatus.playerAnalysis.avatarRevision;
             if (!frameStatus.playerAnalysis.profile.avatarBytes.empty()) {
@@ -1514,29 +1891,40 @@ int main(int argc, char** argv) {
             }
             configMgr.saveLastConfig(updated);
         }
-        if (frameCfg.coachMode && frameStatus.fenValid && !frameStatus.currentFen.empty()) {
-            frameStatus.coachDecision = CoachEngine::evaluate(
-                frameStatus.currentFen,
-                frameStatus.analysis,
-                frameCfg.coachTargetElo,
-                frameCfg.coachPlayerAccuracy,
-                frameCfg.coachTrapTests
-            );
+        if (frameCfg.coachMode) {
+            frameStatus.displayLines = frameStatus.analysis.lines;
+            if (frameStatus.fenValid && !frameStatus.currentFen.empty()) {
+                frameStatus.coachDecision = stabilizer.updateCoach(
+                    frameStatus.currentFen,
+                    frameStatus.analysis,
+                    frameCfg.coachTargetElo,
+                    frameCfg.coachPlayerAccuracy,
+                    frameCfg.coachTrapTests
+                );
+            }
+        } else if (!frameStatus.currentFen.empty()) {
+            frameStatus.displayLines = stabilizer.update(
+                frameStatus.currentFen, frameStatus.analysis, frameCfg.targetElo, frameCfg.arrowCount);
         }
 
         OverlayActions actions;
         InteractiveRect panelRect{};
-        hud.render(frameCfg, frameStatus, actions, panelRect, overlay.dpiScale(), overlay.boldFont(), overlay.pieceTextures());
+        hud.render(frameCfg, frameStatus, actions, panelRect, overlay.dpiScale(), overlay.pieceTextures());
 
-        if (hkEnter.pressed(VK_RETURN) && !ImGui::GetIO().WantTextInput && !actions.suppressEnterHotkey) {
-            std::lock_guard<std::mutex> lock(stateMutex);
-            sharedCfg.autoDetectBoard = true;
-            sharedCfg.autoFlip = true;
+        // Enter is also typed in chats and search boxes. With the menu closed it only acts when there is no board yet.
+        if (hkEnter.pressed(VK_RETURN) && !ImGui::GetIO().WantTextInput && !actions.suppressEnterHotkey &&
+            (frameCfg.showPanel || !frameStatus.boardLocked || !frameStatus.boardVisible)) {
+            frameCfg.autoDetectBoard = true;
+            frameCfg.autoFlip = true;
             rescanRequested = true;
         }
 
         {
             std::lock_guard<std::mutex> lock(stateMutex);
+            // The vision thread may have found the board's direction while this frame was drawn.
+            // Writing the old value back would turn every arrow around.
+            if (frameCfg.flipped == flippedBefore) frameCfg.flipped = sharedCfg.flipped;
+            if (frameCfg.autoFlip == autoFlipBefore) frameCfg.autoFlip = sharedCfg.autoFlip;
             sharedCfg = frameCfg;
             if (actions.manualRectCommitted) {
                 pendingManualRect = actions.manualRect;
@@ -1725,7 +2113,7 @@ int main(int argc, char** argv) {
         if (actions.calibrateStartPos) calibrateRequested = true;
         if (actions.manualAnalyzeNow) {
             if (frameStatus.fenValid && !frameStatus.currentFen.empty()) {
-                triggerStockfishAnalyze(stockfish, frameStatus.currentFen, frameCfg);
+                triggerStockfishAnalyze(stockfish, frameStatus.currentFen, frameCfg, false);
             } else {
                 manualAnalyzeRequested = true;
             }
@@ -1755,5 +2143,6 @@ int main(int argc, char** argv) {
     overlay.shutdown();
     capture.shutdown();
     stockfish.shutdown();
+    if (showMenuEvent) CloseHandle(showMenuEvent);
     return 0;
 }

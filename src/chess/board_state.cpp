@@ -595,3 +595,119 @@ bool BoardState::inferTransition(const BoardState& prev, const char newBoard[8][
     out.epSquare = "-";
     return true;
 }
+
+bool BoardState::afterMove(const std::string& uci, BoardState& out) const {
+    if (uci.size() < 4) return false;
+    const int fc = uci[0] - 'a', fr = '8' - uci[1], tc = uci[2] - 'a', tr = '8' - uci[3];
+    for (int v : {fc, fr, tc, tr}) {
+        if (v < 0 || v > 7) return false;
+    }
+    const char piece = board[fr][fc];
+    const char target = board[tr][tc];
+    if (!isPiece(piece) || pieceColor(piece) != sideToMove) return false;
+    if (isPiece(target) && pieceColor(target) == sideToMove) return false;
+
+    const bool white = sideToMove == 'w';
+    const int dr = tr - fr, dc = tc - fc, adr = std::abs(dr), adc = std::abs(dc);
+    auto clearPath = [&]() {
+        const int sr = (dr > 0) - (dr < 0), sc = (dc > 0) - (dc < 0);
+        for (int r = fr + sr, c = fc + sc; r != tr || c != tc; r += sr, c += sc) {
+            if (isPiece(board[r][c])) return false;
+        }
+        return true;
+    };
+
+    char next[8][8];
+    std::copy(&board[0][0], &board[0][0] + 64, &next[0][0]);
+    char placed = piece;
+    bool ok = false;
+    switch (std::tolower(static_cast<unsigned char>(piece))) {
+        case 'n': ok = (adr == 1 && adc == 2) || (adr == 2 && adc == 1); break;
+        case 'b': ok = adr == adc && adr > 0 && clearPath(); break;
+        case 'r': ok = (adr == 0) != (adc == 0) && clearPath(); break;
+        case 'q': ok = (adr == adc || adr == 0 || adc == 0) && adr + adc > 0 && clearPath(); break;
+        case 'k': {
+            ok = adr <= 1 && adc <= 1 && adr + adc > 0;
+            const int home = white ? 7 : 0;
+            const bool kingSide = tc == 6;
+            const char right = kingSide ? (white ? 'K' : 'k') : (white ? 'Q' : 'q');
+            if (!ok && fr == home && tr == home && fc == 4 && (tc == 6 || tc == 2) && castling.find(right) != std::string::npos) {
+                const int rookC = kingSide ? 7 : 0;
+                ok = true;
+                for (int c = std::min(4, rookC) + 1; c < std::max(4, rookC); ++c) ok = ok && !isPiece(board[home][c]);
+                next[home][kingSide ? 5 : 3] = next[home][rookC];
+                next[home][rookC] = '.';
+            }
+            break;
+        }
+        case 'p': {
+            const int dir = white ? -1 : 1;
+            if (dc == 0) {
+                ok = !isPiece(target) && (dr == dir || (dr == 2 * dir && fr == (white ? 6 : 1) && !isPiece(board[fr + dir][fc])));
+            } else if (adc == 1 && dr == dir) {
+                ok = isPiece(target);
+                if (!ok && epSquare == uci.substr(2, 2)) {
+                    ok = true;
+                    next[fr][tc] = '.';
+                }
+            }
+            if (tr == 0 || tr == 7) {
+                const char promo = uci.size() >= 5 ? uci[4] : 'q';
+                placed = static_cast<char>(white ? std::toupper(static_cast<unsigned char>(promo)) : promo);
+            }
+            break;
+        }
+        default: break;
+    }
+    if (!ok) return false;
+    next[fr][fc] = '.';
+    next[tr][tc] = placed;
+    BoardState result; // out may be *this
+    if (!inferTransition(*this, next, result) || result.sideToMove == sideToMove) return false;
+    if (!result.validateForStockfish().valid) return false;
+    out = result;
+    return true;
+}
+
+bool BoardState::explain(const BoardState& prev, const char newBoard[8][8], BoardState& next,
+                         bool& hasMiddle, BoardState& middle) {
+    hasMiddle = false;
+    std::vector<std::string> changed;
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            if (prev.board[r][c] != newBoard[r][c]) {
+                changed.push_back({static_cast<char>('a' + c), static_cast<char>('8' - r)});
+            }
+        }
+    }
+    if (changed.size() < 2 || changed.size() > 8) return false; // Both sides castling changes 8
+
+    auto arrives = [&](const BoardState& from, const std::string& a, const std::string& b) {
+        if (a == b) return false;
+        const bool lastRank = b[1] == '8' || b[1] == '1';
+        for (const char* promo : {"", "n", "r", "b"}) {
+            if (from.afterMove(a + b + promo, next) && next.samePieces(newBoard)) return true;
+            if (!lastRank) break;
+        }
+        return false;
+    };
+    for (const auto& f : changed) {
+        for (const auto& t : changed) {
+            if (arrives(prev, f, t)) return true;
+        }
+    }
+    for (const auto& f1 : changed) {
+        for (const auto& t1 : changed) {
+            if (f1 == t1 || !prev.afterMove(f1 + t1, middle)) continue;
+            for (const auto& f2 : changed) {
+                for (const auto& t2 : changed) {
+                    if (arrives(middle, f2, t2)) {
+                        hasMiddle = true;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
