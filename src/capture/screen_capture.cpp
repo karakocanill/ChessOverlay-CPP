@@ -229,6 +229,7 @@ bool ScreenCapture::capture(FrameBGRA& outFrame, CaptureRegion region) {
     if (preferGdiNoLayered_.load()) {
         // Without a region the board is still being looked for, so there are no arrows on screen to avoid
         if (region.w > 0 && captureWindow(outFrame, clipped(region, width_, height_))) return true;
+        if (region.w > 0 && blackReads_ > 0 && blackReads_ < 15) return false; // Passing black picture: wait for the next one
     } else if (usingDxgi_ && captureDxgi(outFrame, region)) {
         return true;
     }
@@ -383,7 +384,14 @@ bool ScreenCapture::captureWindow(FrameBGRA& outFrame, const CaptureRegion& r) {
         std::memcpy(outFrame.data.data() + (static_cast<size_t>(y - r.y) * r.w + (x0 - r.x)) * 4, row, static_cast<size_t>(x1 - x0) * 4);
         for (int x = 0; black && x < x1 - x0; x += 16) black = (row[x * 4] | row[x * 4 + 1] | row[x * 4 + 2]) < 8;
     }
-    if (black) unreadableWindow_ = target;
+    if (target != readWindow_) {
+        readWindow_ = target;
+        blackReads_ = 0;
+    }
+    blackReads_ = black ? blackReads_ + 1 : 0;
+    // One black picture can happen while the browser redraws. Only a window that never shows anything is given up,
+    // because the screen copy used instead contains the overlay's own arrows.
+    if (blackReads_ >= 15) unreadableWindow_ = target;
     return !black;
 }
 

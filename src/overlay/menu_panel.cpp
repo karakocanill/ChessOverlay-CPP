@@ -413,6 +413,12 @@ void HudRenderer::drawLiveHero(OverlayConfig& cfg, const OverlayStatus& status, 
             ui::drawMove(dl, 16.0f, ImVec2(q.x + px(110.0f), q.y), toCol32(rankBaseColor(1), 1.0f), cd.secondUci);
             ImGui::Dummy(ImVec2(w, px(20.0f)));
         }
+        if (cfg.coachArrowCount >= 3 && cd.thirdUci.size() >= 4 && !cd.isTrapTest) {
+            ImVec2 q = ImGui::GetCursorScreenPos();
+            ui::drawText(dl, ui::fontText(), 15.0f, q, ui::kMuted, "Üçüncü seçenek");
+            ui::drawMove(dl, 16.0f, ImVec2(q.x + px(110.0f), q.y), toCol32(rankBaseColor(2), 1.0f), cd.thirdUci);
+            ImGui::Dummy(ImVec2(w, px(20.0f)));
+        }
         if (!cd.hiddenBestUci.empty() && cd.hiddenBestUci != cd.recommendedUci) {
             if (coachRevealHidden_) {
                 ImVec2 q = ImGui::GetCursorScreenPos();
@@ -688,10 +694,10 @@ void HudRenderer::drawCoachPage(OverlayConfig& cfg, const OverlayStatus& status,
     {
         ImVec2 p = ImGui::GetCursorScreenPos();
         ui::drawText(ImGui::GetWindowDrawList(), ui::fontSemi(), 16.0f, ImVec2(p.x, p.y + px(8.0f)), ui::kText, "Öneri sayısı");
-        static const char* const kArrows[2] = {"1 ok", "2 ok"};
-        int idx = std::clamp(cfg.coachArrowCount, 1, 2) - 1;
-        ImGui::SetCursorScreenPos(ImVec2(p.x + ImGui::GetContentRegionAvail().x - px(190.0f), p.y));
-        if (ui::segmented("coach_arrows", kArrows, 2, &idx, 190.0f)) {
+        static const char* const kArrows[3] = {"1 ok", "2 ok", "3 ok"};
+        int idx = std::clamp(cfg.coachArrowCount, 1, 3) - 1;
+        ImGui::SetCursorScreenPos(ImVec2(p.x + ImGui::GetContentRegionAvail().x - px(250.0f), p.y));
+        if (ui::segmented("coach_arrows", kArrows, 3, &idx, 250.0f)) {
             cfg.coachArrowCount = idx + 1;
             actions.configChanged = true;
         }

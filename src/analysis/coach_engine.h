@@ -8,6 +8,7 @@ struct CoachDecision {
     bool active = false;
     std::string recommendedUci;
     std::string secondUci;
+    std::string thirdUci;
     std::string hiddenBestUci;
     bool hasHiddenSharpMove = false;
     bool isTrapTest = false;

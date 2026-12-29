@@ -327,12 +327,16 @@ CoachDecision CoachEngine::evaluate(
         }
     }
 
-    // 4. Populate up to 1 distinct second recommendation inside the safe envelope
+    // 4. Populate up to 2 further recommendations inside the safe envelope
     for (const auto& ci : ranked) {
         if (analysis.lines[ci.idx].uciMove == out.recommendedUci) continue;
         if (ci.cpLoss <= maxCpLoss * 1.6 && ci.acc >= bandMinAcc) {
-            out.secondUci = analysis.lines[ci.idx].uciMove;
-            break;
+            if (out.secondUci.empty()) {
+                out.secondUci = analysis.lines[ci.idx].uciMove;
+            } else {
+                out.thirdUci = analysis.lines[ci.idx].uciMove;
+                break;
+            }
         }
     }
 

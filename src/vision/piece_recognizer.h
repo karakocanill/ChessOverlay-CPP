@@ -36,6 +36,10 @@ public:
     // Uses PNG bank + live calibration + hard legality constraints (1 K, 1 k, no pawns on rank 1/8).
     bool recognize(const FrameBGRA& frame, const BoardRect& rect, bool& ioFlipped, bool autoFlipDetect, char outBoard[8][8]);
 
+    // Reads a resting board again and corrects pieces in `board` that clearly look like something else.
+    // Only the kind of piece is corrected, never whether a square is occupied. Returns true if anything changed.
+    bool correctPieces(const FrameBGRA& frame, const BoardRect& rect, bool flipped, char board[8][8]);
+
     // Computes per-square occupancy on curr and lists squares whose piece changed vs prev.
     void detectOccupancyAndChanges(
         const FrameBGRA& prev,

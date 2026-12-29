@@ -875,6 +875,25 @@ bool PieceRecognizer::recognize(const FrameBGRA& frame, const BoardRect& rect, b
     return true;
 }
 
+bool PieceRecognizer::correctPieces(const FrameBGRA& frame, const BoardRect& rect, bool flipped, char board[8][8]) {
+    constexpr float kClearMargin = 0.08f; // Below this the two pieces look too alike to overrule the tracked one
+    char fresh[8][8]{};
+    bool readFlipped = flipped;
+    if (!recognize(frame, rect, readFlipped, false, fresh) || readFlipped != flipped) return false;
+
+    bool corrected = false;
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            if (fresh[r][c] == board[r][c] || fresh[r][c] == '.' || board[r][c] == '.') continue;
+            const auto scores = scoreAllTypes(extractSquare(frame, rect, flipped ? 7 - r : r, flipped ? 7 - c : c));
+            if (scores[pieceToIndex(fresh[r][c])] - scores[pieceToIndex(board[r][c])] < kClearMargin) continue;
+            board[r][c] = fresh[r][c];
+            corrected = true;
+        }
+    }
+    return corrected;
+}
+
 void PieceRecognizer::detectOccupancyAndChanges(
     const FrameBGRA& prev,
     const FrameBGRA& curr,

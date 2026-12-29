@@ -103,7 +103,7 @@ bool ConfigManager::loadFromFile(const std::string& path, OverlayConfig& cfg) co
             else if (key == "coachTrapTests") cfg.coachTrapTests = (std::stoi(val) != 0);
             else if (key == "coachTargetElo") cfg.coachTargetElo = std::clamp(std::stoi(val), 300, 2600);
             else if (key == "coachPlayerAccuracy") cfg.coachPlayerAccuracy = std::clamp(std::stod(val), 35.0, 98.0);
-            else if (key == "coachArrowCount") cfg.coachArrowCount = std::clamp(std::stoi(val), 1, 2);
+            else if (key == "coachArrowCount") cfg.coachArrowCount = std::clamp(std::stoi(val), 1, 3);
             else if (key == "coachUsername") cfg.coachUsername = val;
             else if (key == "activeProfile" && !val.empty()) cfg.activeProfile = val;
         } catch (...) {

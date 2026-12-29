@@ -57,6 +57,8 @@ private:
     DxgiImpl* dxgi_ = nullptr;
     GdiImpl* gdi_ = nullptr;
     void* unreadableWindow_ = nullptr; // Window that only returns black
+    void* readWindow_ = nullptr;       // Window the board is read from
+    int blackReads_ = 0;               // Black pictures in a row from readWindow_
 
     int width_ = 0;
     int height_ = 0;

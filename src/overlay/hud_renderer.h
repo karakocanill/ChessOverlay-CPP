@@ -44,7 +44,7 @@ struct OverlayConfig {
     bool coachTrapTests = true;
     int coachTargetElo = 1000;
     double coachPlayerAccuracy = 65.0;
-    int coachArrowCount = 1; // 1..2 max recommendations
+    int coachArrowCount = 1; // 1..3 max recommendations
     std::string coachUsername;
 
     std::string activeProfile = "Varsayilan";

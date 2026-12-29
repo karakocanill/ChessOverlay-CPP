@@ -195,6 +195,15 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
                 0.85f, 0);
         }
 
+        if (cfg.coachArrowCount >= 3 && !cd.thirdUci.empty() && !cd.isTrapTest) {
+            ImVec4 tint = rankBaseColor(2);
+            tint.w = 0.12f;
+            ImVec4 edge = tint;
+            edge.w = 0.68f;
+            drawCoachMove(cd.thirdUci, toCol32(rankBaseColor(2), opacity * 0.88f),
+                          ImGui::ColorConvertFloat4ToU32(tint), ImGui::ColorConvertFloat4ToU32(edge), 0.74f, 3);
+        }
+
         if (cfg.coachArrowCount >= 2 && !cd.secondUci.empty() && cd.secondUci != cd.recommendedUci && !cd.isTrapTest) {
             drawCoachMove(cd.secondUci,
                 toCol32(rankBaseColor(1), opacity * 0.92f),

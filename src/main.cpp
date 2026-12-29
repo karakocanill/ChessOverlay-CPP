@@ -81,6 +81,15 @@ std::string findConfigsDir() {
     return (exeDir / "configs").string();
 }
 
+// Tracking assumes that the piece which left one square is the one that appeared on the other. After a takeback
+// or a jump to another position that can be a different piece, so the picture has to agree.
+bool movedPiecesMatch(const BoardState& next, const std::vector<std::pair<int, int>>& changed, const char seen[8][8]) {
+    for (const auto& [r, c] : changed) {
+        if (next.board[r][c] != seen[r][c]) return false;
+    }
+    return true;
+}
+
 // The engine always runs at full strength: Stockfish's own Elo/Skill options pick a random weaker
 // move on every search, which made arrows jump. MoveStabilizer handles the Elo level instead.
 int overlayMultiPV(const OverlayConfig& cfg) {
@@ -627,6 +636,38 @@ int runSelfTest() {
         std::cout << "[PASS] Board presence & inverted-orientation self-correction checks.\n";
     }
 
+    // A piece that was misread once must be put right, and a correct board must be left alone
+    {
+        char wrong[8][8];
+        std::memcpy(wrong, state.board, sizeof(wrong));
+        const bool untouched = !recognizer.correctPieces(framePrev, detected, false, wrong);
+        wrong[7][2] = 'R';
+        wrong[0][3] = 'b';
+        if (!untouched || !recognizer.correctPieces(framePrev, detected, false, wrong) ||
+            std::memcmp(wrong, state.board, sizeof(wrong)) != 0) {
+            std::cerr << "[FAIL] Misread pieces were not corrected.\n";
+            return 1;
+        }
+        std::cout << "[PASS] Misread pieces are corrected on the resting board.\n";
+    }
+
+    // A rook that vanished and a bishop that appeared elsewhere are not a rook move
+    {
+        BoardState before, after, next;
+        BoardState::fromFen("6k1/5ppp/8/8/8/8/5PPP/R5K1 w - - 0 1", before);
+        BoardState::fromFen("6k1/5ppp/8/8/8/8/5PPP/2B3K1 w - - 0 1", after);
+        const std::vector<std::pair<int, int>> changed = {{7, 0}, {7, 2}};
+        bool occupied[8][8]{};
+        for (int r = 0; r < 8; ++r) {
+            for (int c = 0; c < 8; ++c) occupied[r][c] = after.board[r][c] != '.';
+        }
+        const bool inferred = BoardState::inferMoveFromChangedSquares(before, changed, occupied, after.board, next);
+        if (inferred && movedPiecesMatch(next, changed, after.board)) {
+            std::cerr << "[FAIL] A different piece was taken for a move.\n";
+            return 1;
+        }
+    }
+
     BoardState tracked;
     std::memcpy(tracked.board, recognized, sizeof(recognized));
     tracked.sideToMove = 'w';
@@ -860,6 +901,15 @@ int runSelfTest() {
                       << " threat=" << cd.threatWarning
                       << " sharp=" << cd.hasHiddenSharpMove
                       << " rec=" << cd.recommendedUci << " second=" << cd.secondUci << "\n";
+            return 1;
+        }
+        PvLine l2;
+        l2.rank = 3; l2.uciMove = "d2d3"; l2.scoreCp = 80;
+        res.lines.push_back(l2);
+        cd = CoachEngine::evaluate(threatFen, res, 1000, 62.0, false);
+        if (cd.secondUci.empty() || cd.thirdUci.empty() || cd.thirdUci == cd.secondUci ||
+            cd.thirdUci == cd.recommendedUci || cd.secondUci == cd.recommendedUci) {
+            std::cerr << "[FAIL] CoachEngine: three different suggestions expected\n";
             return 1;
         }
         std::cout << "[PASS] CoachEngine: safe=" << cd.recommendedUci
@@ -1265,6 +1315,9 @@ int main(int argc, char** argv) {
         std::string threatUci;
         int badReads = 0;
         auto retryAt = loopClock::now();
+        FrameBGRA restFrame;   // Last picture waiting to be checked, or already checked
+        bool restChecked = false;
+        auto auditAt = loopClock::now();
         auto changeSince = loopClock::now();
         auto healAt = loopClock::now();
         std::string healedFen;
@@ -1487,6 +1540,39 @@ int main(int argc, char** argv) {
                             }
                         }
 
+                    // Tracking carries a wrong piece along from move to move. Whenever the picture has stood still
+                    // for a moment, compare every piece with what is really on the board.
+                    bool checkPieces = false;
+                    if (hasBoardState && !shouldRecognize && !hadChange && !lbuttonDown && loopStart >= auditAt) {
+                        auditAt = loopStart + std::chrono::milliseconds(150);
+                        const bool still = frame.width == restFrame.width && frame.data == restFrame.data;
+                        checkPieces = still && !restChecked;
+                        restChecked = still;
+                        if (!still) restFrame = frame;
+                    }
+                    if (checkPieces) {
+                        BoardState fixed = boardState;
+                        if (recognizer.correctPieces(frame, view, localCfg.flipped, fixed.board)) {
+                            const std::string home = BoardState::inferCastlingFromHomeSquares(fixed.board);
+                            std::string rights;
+                            for (char right : fixed.castling) {
+                                if (home.find(right) != std::string::npos) rights += right;
+                            }
+                            fixed.castling = rights.empty() ? "-" : rights;
+                            const auto val = fixed.validateForStockfish();
+                            if (val.valid) {
+                                boardState = fixed;
+                                lastValidation = val;
+                                std::memcpy(previewBoard, boardState.board, sizeof(previewBoard));
+                                lastSettledFrame = frame;
+                                eventMsg = "Yanlış okunan taş düzeltildi";
+                                if (liveGame.plies.empty()) initLiveGameFromState(liveGame, boardState, localCfg.flipped);
+                                lastAnalyzedFen = boardState.toFen();
+                                triggerStockfishAnalyze(stockfish, lastAnalyzedFen, localCfg);
+                            }
+                        }
+                    }
+
                     if (toggleSideRequested.exchange(false) && hasBoardState) {
                         boardState.sideToMove = (boardState.sideToMove == 'w') ? 'b' : 'w';
                         lastValidation = boardState.validateForStockfish();
@@ -1518,7 +1604,8 @@ int main(int argc, char** argv) {
                                 char rec[8][8]{};
                                 recognizer.recognize(frame, view, flipped, false, rec);
                                 BoardState nextState;
-                                if (BoardState::inferMoveFromChangedSquares(boardState, changed, occ, rec, nextState)) {
+                                if (BoardState::inferMoveFromChangedSquares(boardState, changed, occ, rec, nextState) &&
+                                    movedPiecesMatch(nextState, changed, rec)) {
                                     // Strictly verify all 64 squares against live occupancy so ghost pieces never accumulate
                                     bool occMatch = true;
                                     for (int rr = 0; rr < 8 && occMatch; ++rr) {
@@ -1633,6 +1720,7 @@ int main(int argc, char** argv) {
 
                         // Always settle the reference frame after a recognition pass so static boards never spin in a loop.
                         lastSettledFrame = frame;
+                        restChecked = false;
                         if (lastValidation.valid) {
                             badReads = 0;
                         } else {
