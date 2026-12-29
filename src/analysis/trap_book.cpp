@@ -44,11 +44,6 @@ const std::string& startKey() {
     return k;
 }
 
-// "e2e4" -> "e2-e4"
-std::string readableMove(const std::string& uci) {
-    return uci.size() < 4 ? uci : uci.substr(0, 2) + "-" + uci.substr(2);
-}
-
 std::string formatReplies(const std::vector<std::string>& replies) {
     if (replies.empty()) return "";
     std::string out = "Beklenen: ";
@@ -145,6 +140,11 @@ const TrapIndex* indexFor(const Trap& trap) {
 }
 
 } // namespace
+
+// "e2e4" -> "e2-e4"
+std::string readableMove(const std::string& uci) {
+    return uci.size() < 4 ? uci : uci.substr(0, 2) + "-" + uci.substr(2);
+}
 
 std::string positionKey(const std::string& fen) {
     const size_t sp1 = fen.find(' ');
@@ -317,13 +317,158 @@ const std::vector<Trap>& allTraps() {
             "lasker_tuzagi",
             "Lasker Tuzağı",
             "Albin at terfisi",
-            "Bb4+ ve fxe1=N+ terfisiyle beyaz veziri veya kaleyi kazanır.",
+            "Bb4+ ve fxg1=N+ terfisiyle beyaz veziri veya kaleyi kazanır.",
             'b', 'p',
             {
                 {"d2d4", "d7d5", "c2c4", "e7e5", "d4e5", "d5d4", "e2e3", "f8b4", "c1d2", "d4e3", "d2b4", "e3f2", "e1f2", "d8d1"},
                 {"d2d4", "d7d5", "c2c4", "e7e5", "d4e5", "d5d4", "e2e3", "f8b4", "c1d2", "d4e3", "d2b4", "e3f2", "e1e2", "f2g1n", "h1g1", "c8g4"},
                 {"d2d4", "d7d5", "c2c4", "e7e5", "d4e5", "d5d4", "e2e3", "f8b4", "c1d2", "d4e3", "d2b4", "e3f2", "e1e2", "f2g1n", "e2e1", "d8h4", "g2g3", "h4e4", "e1f2", "e4h1"},
                 {"d2d4", "d7d5", "c2c4", "e7e5", "d4e5", "d5d4", "e2e3", "f8b4", "c1d2", "d4e3", "d2b4", "e3f2", "e1e2", "f2g1n", "e2e1", "d8h4", "g2g3", "h4e4", "f1e2", "e4h1"},
+            }
+        },
+
+        // ---- MORE TRAPS TO PUT ON THE WHEEL (the first six of each side are the default) ----
+        {
+            "smith_morra",
+            "Smith-Morra Gambiti",
+            "Sicilya'ya karşı",
+            "Piyon verip e5 ve f7 vuruşlarıyla siyahın vezirini düşürür.",
+            'w', 'P',
+            {
+                {"e2e4", "c7c5", "d2d4", "c5d4", "c2c3", "d4c3", "b1c3", "d7d6", "f1c4", "g8f6", "e4e5", "d6e5", "c4f7", "e8f7", "d1d8"},
+                {"e2e4", "c7c5", "d2d4", "c5d4", "c2c3", "d4c3", "b1c3", "b8c6", "g1f3", "d7d6", "f1c4", "g8f6", "e4e5", "c6e5", "f3e5", "d6e5", "c4f7", "e8f7", "d1d8"},
+                {"e2e4", "c7c5", "d2d4", "c5d4", "c2c3", "d4c3", "b1c3", "b8c6", "g1f3", "e7e5", "f1c4", "g8f6", "f3g5", "d7d6", "g5f7"},
+                {"e2e4", "c7c5", "d2d4", "c5d4", "c2c3", "d4c3", "b1c3", "b8c6", "g1f3", "e7e5", "f1c4", "d7d6", "e1g1", "g8f6", "f3g5", "h7h6", "g5f7"},
+            }
+        },
+        {
+            "caro_kann_mati",
+            "Caro-Kann Matı",
+            "Atla boğmaca mat",
+            "Vezir e2'den e7 piyonunu çiviler, at d6'da mat eder.",
+            'w', 'N',
+            {
+                {"e2e4", "c7c6", "d2d4", "d7d5", "b1c3", "d5e4", "c3e4", "b8d7", "d1e2", "g8f6", "e4d6"},
+            }
+        },
+        {
+            "fransiz_tuzagi",
+            "Fransız Tuzağı",
+            "d4'te vezir avı",
+            "d4 piyonunu yedirip fil şahıyla siyahın vezirini alır.",
+            'w', 'B',
+            {
+                {"e2e4", "e7e6", "d2d4", "d7d5", "e4e5", "c7c5", "c2c3", "b8c6", "g1f3", "d8b6", "f1d3", "c5d4", "c3d4", "c6d4", "f3d4", "b6d4", "d3b5", "c8d7", "d1d4"},
+                {"e2e4", "e7e6", "d2d4", "d7d5", "e4e5", "c7c5", "c2c3", "b8c6", "g1f3", "d8b6", "f1d3", "c5d4", "c3d4", "c6d4", "f3d4", "b6d4", "d3b5", "e8d8", "d1d4"},
+                {"e2e4", "e7e6", "d2d4", "d7d5", "e4e5", "c7c5", "c2c3", "b8c6", "g1f3", "d8b6", "f1d3", "c5d4", "c3d4", "c6d4", "f3d4", "b6d4", "d3b5", "e8e7", "d1d4"},
+            }
+        },
+        {
+            "vezir_gambiti",
+            "Vezir Gambiti",
+            "Köşedeki kaleye göz",
+            "c4 piyonunu korumaya çalışan siyahın kale köşesini vurur.",
+            'w', 'Q',
+            {
+                {"d2d4", "d7d5", "c2c4", "d5c4", "e2e3", "b7b5", "a2a4", "c7c6", "a4b5", "c6b5", "d1f3"},
+                {"d2d4", "d7d5", "c2c4", "d5c4", "e2e3", "b7b5", "a2a4", "a7a6", "a4b5", "a6b5", "a1a8"},
+            }
+        },
+        {
+            "petrov_tuzagi",
+            "Petrov Tuzağı",
+            "Açarak vezir kazan",
+            "Vezir e2'ye gelir, at c6'ya sıçrarken açarak şah çeker.",
+            'w', 'Q',
+            {
+                {"e2e4", "e7e5", "g1f3", "g8f6", "f3e5", "f6e4", "d1e2", "e4f6", "e5c6"},
+                {"e2e4", "e7e5", "g1f3", "g8f6", "f3e5", "f6e4", "d1e2", "d7d5", "d2d3", "e4f6", "e5c6"},
+                {"e2e4", "e7e5", "g1f3", "g8f6", "f3e5", "f6e4", "d1e2", "e4c5", "e5c6"},
+                {"e2e4", "e7e5", "g1f3", "g8f6", "f3e5", "f6e4", "d1e2", "e4g5", "e5c6"},
+            }
+        },
+        {
+            "philidor_tuzagi",
+            "Philidor Tuzağı",
+            "f7'ye çifte baskı",
+            "Merkezi açıp fil ve vezirle f7 karesine yüklenir.",
+            'w', 'B',
+            {
+                {"e2e4", "e7e5", "g1f3", "d7d6", "d2d4", "b8d7", "f1c4", "f8e7", "d4e5", "d6e5", "d1d5"},
+                {"e2e4", "e7e5", "g1f3", "d7d6", "d2d4", "b8d7", "f1c4", "h7h6", "d4e5", "d6e5", "c4f7", "e8f7", "f3e5"},
+            }
+        },
+        {
+            "fil_tuzagi",
+            "Elephant Tuzağı",
+            "Vezir Gambiti'ne karşı",
+            "d5 piyonunu yedirir, fil şahıyla veziri geri alıp taş kazanır.",
+            'b', 'b',
+            {
+                {"d2d4", "d7d5", "c2c4", "e7e6", "b1c3", "g8f6", "c1g5", "b8d7", "c4d5", "e6d5", "c3d5", "f6d5", "g5d8", "f8b4", "d1d2", "b4d2", "e1d2", "e8d8"},
+            }
+        },
+        {
+            "sibirya_tuzagi",
+            "Sibirya Tuzağı",
+            "Morra'ya h2 matı",
+            "At g4 ve d4'e gelir, vezir h2'de mat tehdit eder.",
+            'b', 'q',
+            {
+                {"e2e4", "c7c5", "d2d4", "c5d4", "c2c3", "d4c3", "b1c3", "b8c6", "g1f3", "e7e6", "f1c4", "d8c7", "e1g1", "g8f6", "d1e2", "f6g4", "h2h3", "c6d4", "f3d4", "c7h2"},
+                {"e2e4", "c7c5", "d2d4", "c5d4", "c2c3", "d4c3", "b1c3", "b8c6", "g1f3", "e7e6", "f1c4", "d8c7", "e1g1", "g8f6", "d1e2", "f6g4", "h2h3", "c6d4", "h3g4", "d4e2"},
+                {"e2e4", "c7c5", "d2d4", "c5d4", "c2c3", "d4c3", "b1c3", "b8c6", "g1f3", "e7e6", "f1c4", "d8c7", "e1g1", "g8f6", "d1e2", "f6g4", "h2h3", "c6d4", "e2d1", "d4f3"},
+            }
+        },
+        {
+            "nuhun_gemisi",
+            "Nuh'un Gemisi",
+            "İspanyol filini hapset",
+            "Piyonları sürüp beyazın b3 filini kapana kıstırır.",
+            'b', 'p',
+            {
+                {"e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "d7d6", "d2d4", "b7b5", "a4b3", "c6d4", "f3d4", "e5d4", "d1d4", "c7c5", "d4d5", "c8e6", "d5c6", "e6d7", "c6d5", "c5c4"},
+                {"e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "d7d6", "d2d4", "b7b5", "a4b3", "c6d4", "f3d4", "e5d4", "d1d4", "c7c5", "d4d1", "c5c4"},
+                {"e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "d7d6", "d2d4", "b7b5", "a4b3", "c6d4", "f3d4", "e5d4", "d1d4", "c7c5", "d4d3", "c5c4"},
+            }
+        },
+        {
+            "mortimer",
+            "Mortimer Tuzağı",
+            "İspanyol'da çatal",
+            "e5 piyonunu yedirip a5'ten vezir çatalıyla taş kazanır.",
+            'b', 'n',
+            {
+                {"e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "g8f6", "d2d3", "c6e7", "f3e5", "c7c6", "b5c4", "d8a5", "b1c3", "a5e5"},
+                {"e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "g8f6", "d2d3", "c6e7", "f3e5", "c7c6", "b5a4", "d8a5", "b1c3", "a5e5"},
+                {"e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "g8f6", "d2d3", "c6e7", "f3e5", "c7c6", "e5c4", "d7d6", "b5a4", "b7b5"},
+            }
+        },
+        {
+            "from_gambiti",
+            "From Gambiti",
+            "1.f4'e hızlı mat",
+            "Şah kanadındaki açığa vezir ve fille mat kurar.",
+            'b', 'b',
+            {
+                {"f2f4", "e7e5", "f4e5", "d7d6", "e5d6", "f8d6", "b1c3", "d8h4", "g2g3", "h4g3", "h2g3", "d6g3"},
+                {"f2f4", "e7e5", "f4e5", "d7d6", "e5d6", "f8d6", "g1f3", "g7g5", "h2h3", "d6g3"},
+                {"f2f4", "e7e5", "g2g4", "d8h4"},
+                {"f2f4", "e7e5", "f4e5", "d7d6", "e5d6", "f8d6", "e2e4", "d8h4", "g2g3", "d6g3", "h2g3", "h4h1"},
+                {"f2f4", "e7e5", "f4e5", "d7d6", "e5d6", "f8d6", "d2d4", "d8h4", "g2g3", "d6g3", "h2g3", "h4h1"},
+            }
+        },
+        {
+            "sah_gambiti_tuzagi",
+            "Şah Gambiti Tuzağı",
+            "e5'i yiyene h4",
+            "Vezir h4 şahıyla kaleyi alır ya da e4'te mat eder.",
+            'b', 'q',
+            {
+                {"e2e4", "e7e5", "f2f4", "f8c5", "f4e5", "d8h4", "g2g3", "h4e4", "d1e2", "e4h1"},
+                {"e2e4", "e7e5", "f2f4", "f8c5", "f4e5", "d8h4", "e1e2", "h4e4"},
+                {"e2e4", "e7e5", "f2f4", "f8c5", "f4e5", "d8h4", "g2g3", "h4e4", "g1e2", "e4h1"},
+                {"e2e4", "e7e5", "f2f4", "f8c5", "f4e5", "d8h4", "g2g3", "h4e4", "f1e2", "e4h1"},
             }
         },
     };
@@ -334,6 +479,30 @@ std::vector<const Trap*> trapsFor(char side) {
     std::vector<const Trap*> out;
     for (const auto& t : allTraps()) {
         if (t.side == side) out.push_back(&t);
+    }
+    return out;
+}
+
+std::vector<const Trap*> wheelTraps(const std::string& ids, char side) {
+    std::vector<const Trap*> out;
+    std::stringstream ss(ids);
+    std::string id;
+    while (std::getline(ss, id, ',') && static_cast<int>(out.size()) < kMaxWheelSlices) {
+        const Trap* t = find(id);
+        if (t && t->side == side && std::find(out.begin(), out.end(), t) == out.end()) out.push_back(t);
+    }
+    if (static_cast<int>(out.size()) < kMinWheelSlices) {
+        out = trapsFor(side);
+        out.resize(kDefaultWheelSlices);
+    }
+    return out;
+}
+
+std::string wheelIds(const std::vector<const Trap*>& traps) {
+    std::string out;
+    for (const Trap* t : traps) {
+        if (!out.empty()) out += ',';
+        out += t->id;
     }
     return out;
 }
@@ -428,9 +597,8 @@ bool validateBook(std::string& errorOut) {
             return false;
         }
     }
-    if (whiteCount != 6 || blackCount != 6) {
-        errorOut = "Her taraf icin 6 tuzak olmali (w=" + std::to_string(whiteCount) +
-                   ", b=" + std::to_string(blackCount) + ")";
+    if (whiteCount < kMaxWheelSlices || blackCount < kMaxWheelSlices) {
+        errorOut = "Her taraf icin en az " + std::to_string(kMaxWheelSlices) + " tuzak olmali";
         return false;
     }
     return true;

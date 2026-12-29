@@ -329,11 +329,12 @@ void HoldTrigger::cancelCurrentHold() {
 void HoldTrigger::startHookThread() {
     if (hookThread_.joinable()) return;
     hookThreadId_.store(0, std::memory_order_release);
-    pendingReplay_.store(0, std::memory_order_release);
     cancelRequested_.store(false, std::memory_order_release);
     mouseOpen_.store(false, std::memory_order_release);
     activeHookVk_.store(triggerVk_.load(std::memory_order_acquire), std::memory_order_release);
 
+    senderStop_ = false;
+    senderThread_ = std::thread(&HoldTrigger::senderMain, this);
     hookThread_ = std::thread(&HoldTrigger::hookThreadMain, this);
 }
 
@@ -348,20 +349,36 @@ void HoldTrigger::stopHookThread() {
         PostThreadMessageW(tid, WM_QUIT, 0, 0);
     }
     hookThread_.join();
+    {
+        std::lock_guard<std::mutex> lock(replayMutex_);
+        senderStop_ = true;
+    }
+    replayCv_.notify_one();
+    senderThread_.join();
     hookThreadId_.store(0, std::memory_order_release);
     mouseOpen_.store(false, std::memory_order_release);
 }
 
-void HoldTrigger::handlePendingReplay() {
-    const int bits = pendingReplay_.exchange(0, std::memory_order_acq_rel);
-    if (bits == 0) return;
-    sendMouseButton(pendingReplayVk_.load(std::memory_order_acquire), (bits & 1) != 0, (bits & 2) != 0);
+void HoldTrigger::queueReplay(int bits, int vk) {
+    {
+        std::lock_guard<std::mutex> lock(replayMutex_);
+        replays_.emplace_back(bits, vk);
+    }
+    replayCv_.notify_one();
 }
 
-void HoldTrigger::queueReplay(int bits, int vk) {
-    pendingReplayVk_.store(vk, std::memory_order_relaxed);
-    pendingReplay_.fetch_or(bits, std::memory_order_acq_rel);
-    PostThreadMessageW(GetCurrentThreadId(), kMsgWake, 0, 0); // Hooks run on this very thread
+void HoldTrigger::senderMain() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    std::unique_lock<std::mutex> lock(replayMutex_);
+    while (true) {
+        replayCv_.wait(lock, [this] { return senderStop_ || !replays_.empty(); });
+        if (replays_.empty()) return; // Stopping, and nothing is held back any more
+        const auto [bits, vk] = replays_.front();
+        replays_.pop_front();
+        lock.unlock();
+        sendMouseButton(vk, (bits & 1) != 0, (bits & 2) != 0);
+        lock.lock();
+    }
 }
 
 void HoldTrigger::hookThreadMain() {
@@ -385,7 +402,6 @@ void HoldTrigger::hookThreadMain() {
 
     UINT_PTR timerId = 0; // Runs only while a press is undecided
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        handlePendingReplay();
         const bool undecided = gesture_.state() == HoldGesture::State::Pending;
         if (undecided && timerId == 0) {
             timerId = SetTimer(nullptr, 0, 15, nullptr);
@@ -400,7 +416,7 @@ void HoldTrigger::hookThreadMain() {
             if (newVk != oldVk) {
                 const HoldActions act = gesture_.onDisarm();
                 if (act.replayDown) {
-                    sendMouseButton(oldVk, true, false);
+                    queueReplay(1, oldVk);
                 }
                 if (act.closed) {
                     mouseOpen_.store(false, std::memory_order_release);
@@ -414,7 +430,7 @@ void HoldTrigger::hookThreadMain() {
         if (cancelRequested_.exchange(false, std::memory_order_acq_rel)) {
             const HoldActions act = gesture_.onDisarm();
             if (act.replayDown) {
-                sendMouseButton(activeHookVk_.load(std::memory_order_acquire), true, false);
+                queueReplay(1, activeHookVk_.load(std::memory_order_acquire));
             }
             if (act.closed) {
                 mouseOpen_.store(false, std::memory_order_release);
@@ -424,7 +440,7 @@ void HoldTrigger::hookThreadMain() {
         if (!armed_.load(std::memory_order_acquire)) {
             const HoldActions act = gesture_.onDisarm();
             if (act.replayDown) {
-                sendMouseButton(activeHookVk_.load(std::memory_order_acquire), true, false);
+                queueReplay(1, activeHookVk_.load(std::memory_order_acquire));
             }
             if (act.closed) {
                 mouseOpen_.store(false, std::memory_order_release);
@@ -438,10 +454,9 @@ void HoldTrigger::hookThreadMain() {
     }
 
     // On shutdown, balance any held-back down before removing the hook.
-    handlePendingReplay();
     const HoldActions shutdownAct = gesture_.onDisarm();
     if (shutdownAct.replayDown) {
-        sendMouseButton(activeHookVk_.load(std::memory_order_acquire), true, false);
+        queueReplay(1, activeHookVk_.load(std::memory_order_acquire));
     }
     mouseOpen_.store(false, std::memory_order_release);
 

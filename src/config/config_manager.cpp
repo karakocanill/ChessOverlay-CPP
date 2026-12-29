@@ -74,6 +74,8 @@ bool ConfigManager::saveToFile(const std::string& path, const OverlayConfig& cfg
     out << "coachArrowCount=" << cfg.coachArrowCount << "\n";
     out << "coachUsername=" << cfg.coachUsername << "\n";
     out << "trapWheel=" << (cfg.trapWheel ? 1 : 0) << "\n";
+    out << "trapWheelWhite=" << cfg.trapWheelWhite << "\n";
+    out << "trapWheelBlack=" << cfg.trapWheelBlack << "\n";
     out << "trapTriggerVk=" << cfg.trapTriggerVk << "\n";
     out << "activeProfile=" << cfg.activeProfile << "\n";
     return out.good();
@@ -113,6 +115,8 @@ bool ConfigManager::loadFromFile(const std::string& path, OverlayConfig& cfg) co
             else if (key == "coachArrowCount") cfg.coachArrowCount = std::clamp(std::stoi(val), 1, 3);
             else if (key == "coachUsername") cfg.coachUsername = val;
             else if (key == "trapWheel") cfg.trapWheel = (std::stoi(val) != 0);
+            else if (key == "trapWheelWhite") cfg.trapWheelWhite = trap::wheelIds(trap::wheelTraps(val, 'w'));
+            else if (key == "trapWheelBlack") cfg.trapWheelBlack = trap::wheelIds(trap::wheelTraps(val, 'b'));
             else if (key == "trapTriggerVk") cfg.trapTriggerVk = input::sanitizeTriggerVk(std::stoi(val));
             else if (key == "activeProfile" && !val.empty()) cfg.activeProfile = val;
         } catch (...) {

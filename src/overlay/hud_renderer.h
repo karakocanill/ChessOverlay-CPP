@@ -56,6 +56,8 @@ struct OverlayConfig {
 
     bool trapWheel = true;
     int trapTriggerVk = 4; // VK_MBUTTON
+    std::string trapWheelWhite; // Comma separated trap ids, empty = default set
+    std::string trapWheelBlack;
 
     std::string activeProfile = "Varsayilan";
 };
@@ -243,6 +245,9 @@ private:
     void drawEnginePage(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions);
     void drawCoachPage(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions);
     void drawViewPage(OverlayConfig& cfg, OverlayActions& actions);
+    void drawTrapEditor(OverlayConfig& cfg, OverlayActions& actions, float dt, const std::array<void*, 12>& pieceTextures);
+    void loadTrapPreview(const trap::Trap& t, int line);
+    void drawTrapPreviewBoard(float boardPx, const std::array<void*, 12>& pieceTextures);
     void drawVisionPage(const OverlayConfig& cfg, const OverlayStatus& status, const std::array<void*, 12>& pieceTextures);
     void drawProfilesPage(const OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions);
     void drawReviewPage(const OverlayStatus& status, OverlayActions& actions, float dt, const std::array<void*, 12>& pieceTextures, MistakeBook* mistakeBook);
@@ -311,5 +316,20 @@ private:
     bool prevCaptureKeys_[256]{};
     std::string trapKeyError_;
     uint64_t shownTrapEventId_ = 0;
+
+    // "Tuzak çarkı" editor: wheel contents and a playable preview of one line
+    struct TrapEditor {
+        bool open = false;
+        int side = 0; // 0 white, 1 black
+        const trap::Trap* shown = nullptr;
+        int line = 0;
+        int step = 0;       // Moves already played on the preview board
+        float slide = 1.0f; // 0..1 while the last move is moving
+        float wait = 0.0f;
+        bool playing = false;
+        std::vector<BoardState> states;
+        std::string message;
+    };
+    TrapEditor trapEditor_;
     std::chrono::steady_clock::time_point trapEventShownAt_{};
 };

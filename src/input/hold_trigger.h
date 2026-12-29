@@ -3,7 +3,10 @@
 #include <windows.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -78,8 +81,8 @@ private:
     void startHookThread();
     void stopHookThread();
     void hookThreadMain();
-    void handlePendingReplay();
-    void queueReplay(int bits, int vk);
+    void senderMain();
+    void queueReplay(int bits, int vk); // Bits: 1=down, 2=up (sent in that order)
 
     static LRESULT CALLBACK mouseHookProc(int nCode, WPARAM wParam, LPARAM lParam);
 
@@ -90,13 +93,19 @@ private:
     std::atomic<bool> armed_{false};
     std::atomic<bool> mouseOpen_{false};
     std::atomic<bool> cancelRequested_{false};
-    std::atomic<int> pendingReplay_{0}; // Bits: 1=down, 2=up (always sent in that order)
-    std::atomic<int> pendingReplayVk_{0};
     std::atomic<uint32_t> hookThreadId_{0};
 
     // Owned exclusively by the hook thread
     HoldGesture gesture_;
     std::thread hookThread_;
+
+    // Replayed clicks are sent from a thread of their own. SendInput on the hook thread keeps that thread from
+    // answering the hook call for the very same click, and Windows then holds the click back for 300 ms.
+    std::thread senderThread_;
+    std::mutex replayMutex_;
+    std::condition_variable replayCv_;
+    std::deque<std::pair<int, int>> replays_; // bits, button
+    bool senderStop_ = false;
 
     // Owned exclusively by the UI thread (keyboard trigger mode)
     bool keyOpen_ = false;

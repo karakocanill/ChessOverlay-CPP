@@ -51,6 +51,14 @@ std::string positionKey(const std::string& fen);
 
 const std::vector<Trap>& allTraps();
 std::vector<const Trap*> trapsFor(char side);
+// Traps on the wheel in slice order, from a comma separated id list. Unknown, doubled and other-side ids
+// are skipped; fewer than kMinWheelSlices left means the default set.
+constexpr int kMinWheelSlices = 2;
+constexpr int kMaxWheelSlices = 8;
+constexpr int kDefaultWheelSlices = 6;
+std::vector<const Trap*> wheelTraps(const std::string& ids, char side);
+std::string wheelIds(const std::vector<const Trap*>& traps);
+std::string readableMove(const std::string& uci); // "e2e4" -> "e2-e4"
 const Trap* find(const std::string& id);
 int indexOf(const std::string& id);
 const Trap* byIndex(int idx);
@@ -66,7 +74,7 @@ bool isTrapMove(const Trap& trap, const std::string& beforeFen, const std::strin
 // Returns {currentPly, totalPlies} along the trap line; {0, 0} if not in trap.
 std::pair<int, int> progress(const Trap& trap, const std::string& fen);
 
-// Validates all traps in the book (6 per side, all moves legal, no conflicting user moves).
+// Validates all traps in the book (enough per side to fill the wheel, all moves legal, no conflicting user moves).
 bool validateBook(std::string& errorOut);
 
 class TrapSession {

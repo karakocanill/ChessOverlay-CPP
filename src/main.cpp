@@ -2108,7 +2108,14 @@ int runSelfTest() {
         }
         const auto whiteTraps = trap::trapsFor('w');
         const auto blackTraps = trap::trapsFor('b');
-        if (whiteTraps.size() != 6 || blackTraps.size() != 6) return fail("expected 6 traps per side");
+        if (whiteTraps.size() != 12 || blackTraps.size() != 12) return fail("expected 12 traps per side");
+
+        // Wheel contents: default, order kept, bad / doubled / other-side ids skipped, at most 8
+        if (trap::wheelTraps("", 'w').size() != 6 || trap::wheelTraps("coban_mati", 'w').size() != 6) return fail("default wheel");
+        if (trap::wheelIds(trap::wheelTraps("petrov_tuzagi,yok,coban_mati,petrov_tuzagi,englund_gambiti", 'w')) != "petrov_tuzagi,coban_mati") {
+            return fail("wheel id list");
+        }
+        if (trap::wheelTraps(trap::wheelIds(blackTraps), 'b').size() != 8) return fail("wheel holds more than 8");
 
         auto isCheckmatePos = [](const BoardState& bs) -> bool {
             const char kingCh = (bs.sideToMove == 'w') ? 'K' : 'k';
@@ -2353,9 +2360,10 @@ int runSelfTest() {
             OverlayConfig c1;
             c1.trapWheel = false;
             c1.trapTriggerVk = VK_XBUTTON1;
+            c1.trapWheelBlack = "mortimer,stafford_gambiti,from_gambiti";
             if (!cm.saveLastConfig(c1)) return fail("trap config save failed");
             OverlayConfig c2;
-            if (!cm.loadLastConfig(c2) || c2.trapWheel || c2.trapTriggerVk != VK_XBUTTON1) {
+            if (!cm.loadLastConfig(c2) || c2.trapWheelBlack != c1.trapWheelBlack || c2.trapWheel || c2.trapTriggerVk != VK_XBUTTON1) {
                 return fail("trap config round-trip failed");
             }
 
@@ -2383,7 +2391,7 @@ int runSelfTest() {
             fs::remove_all(tmpDir, ec);
         }
 
-        std::cout << "[PASS] TrapWheel: 12 traps legal & conflict-free (" << mateLineCount
+        std::cout << "[PASS] TrapWheel: 24 traps legal & conflict-free (" << mateLineCount
                   << " mate lines), TrapSession, HoldGesture, pickSlice, config\n";
     }
 
@@ -3562,7 +3570,8 @@ int main(int argc, char** argv) {
         holdTrigger.setArmed(canOpenTrapWheel);
         const bool triggerHeld = holdTrigger.isHeld();
         const overlay::TrapWheelOutput wheelOut = trapWheel.updateAndDraw(
-            triggerHeld, canOpenTrapWheel, trapUserSide, trapSession,
+            triggerHeld, canOpenTrapWheel,
+            trap::wheelTraps(trapUserSide == 'b' ? frameCfg.trapWheelBlack : frameCfg.trapWheelWhite, trapUserSide), trapSession,
             overlay.hwnd(), overlay.dpiScale(), overlay.pieceTextures()
         );
         if (wheelOut.cancelled) {

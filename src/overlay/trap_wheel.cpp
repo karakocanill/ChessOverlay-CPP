@@ -16,7 +16,6 @@ namespace {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kTwoPi = 2.0f * kPi;
 constexpr float kHalfPi = 0.5f * kPi;
-constexpr int kMaxSlices = 6;
 
 ImU32 scaleAlpha(ImU32 c, float alpha) {
     const int a = static_cast<int>(std::clamp(((c >> 24) & 0xFF) * alpha, 0.0f, 255.0f));
@@ -165,41 +164,47 @@ int pickSlice(float dx, float dy, int count, float deadZone) {
     return idx;
 }
 
-TrapWheel::~TrapWheel() {
-    restoreCursor();
-}
+void drawWheelPreview(ImDrawList* dl, ImVec2 center, float radius, const std::vector<const trap::Trap*>& traps,
+                      const std::string& selectedId, int hovered, const std::array<void*, 12>& pieceTextures) {
+    const int count = static_cast<int>(traps.size());
+    if (count <= 0) return;
+    const float inner = radius * 0.27f;
+    const float span = kTwoPi / static_cast<float>(count);
+    const float gap = ui::px(1.6f) / radius;
+    for (int i = 0; i < count; ++i) {
+        const trap::Trap* t = traps[static_cast<size_t>(i)];
+        const bool on = selectedId == t->id;
+        const float mid = -kHalfPi + span * static_cast<float>(i);
+        const ImU32 fill = on ? ui::kIvory : i == hovered ? ui::kControl : (i % 2) ? ui::kFeltDeep : ui::kFeltSquare;
+        drawRingSector(dl, center, inner, radius, mid - span * 0.5f + gap, mid + span * 0.5f - gap,
+                       ui::col(fill), ui::col(on ? ui::kIvoryHot : ui::kLine), ui::px(1.0f));
 
-void TrapWheel::saveAndCenterCursor(HWND overlayHwnd, float centerX, float centerY) {
-    if (!cursorSaved_) {
-        if (GetCursorPos(&savedCursor_)) {
-            cursorSaved_ = true;
+        const float r = radius * 0.67f;
+        const ImVec2 c(center.x + std::cos(mid) * r, center.y + std::sin(mid) * r);
+        const float textPx = ui::px(12.5f);
+        const float icon = radius * 0.17f;
+        const float maxW = std::min(2.0f * r * std::sin(std::min(span, kPi) * 0.5f) * 0.86f, radius * 0.62f);
+        const auto lines = wrapLines(ui::fontSemi(), textPx, t->name, maxW, 2);
+        const float textH = static_cast<float>(lines.size()) * textPx * 1.15f;
+        const float top = c.y - (icon + textH) * 0.5f;
+        const int tex = hud::pieceCharToTexIdx(t->icon);
+        if (tex >= 0 && pieceTextures[tex]) {
+            dl->AddImage(ImTextureRef(static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(pieceTextures[tex]))),
+                         ImVec2(c.x - icon * 0.5f, top), ImVec2(c.x + icon * 0.5f, top + icon),
+                         ImVec2(0.0f, 0.0f), ImVec2(1.0f, 1.0f), ui::col(IM_COL32_WHITE));
         }
-    }
-    POINT pt{static_cast<LONG>(std::lround(centerX)), static_cast<LONG>(std::lround(centerY))};
-    if (overlayHwnd) {
-        ClientToScreen(overlayHwnd, &pt);
-    }
-    SetCursorPos(pt.x, pt.y);
-}
-
-void TrapWheel::restoreCursor() {
-    if (cursorSaved_) {
-        SetCursorPos(savedCursor_.x, savedCursor_.y);
-        cursorSaved_ = false;
+        drawCenteredLines(dl, ui::fontSemi(), textPx, lines, c.x, top + icon, 0.0f, ui::col(on ? ui::kInk : ui::kText));
     }
 }
 
 void TrapWheel::forceClose() {
-    if (open_) {
-        open_ = false;
-    }
-    restoreCursor();
+    open_ = false;
 }
 
 TrapWheelOutput TrapWheel::updateAndDraw(
     bool triggerHeld,
     bool canOpen,
-    char userSide,
+    const std::vector<const trap::Trap*>& traps,
     const trap::TrapSession& session,
     HWND overlayHwnd,
     float dpiScale,
@@ -209,30 +214,40 @@ TrapWheelOutput TrapWheel::updateAndDraw(
     ImGuiIO& io = ImGui::GetIO();
     const float dt = std::clamp(io.DeltaTime, 0.001f, 0.1f);
     const ImVec2 disp = io.DisplaySize;
-    const ImVec2 center(disp.x * 0.5f, disp.y * 0.5f);
-
     const float outerR = std::min(290.0f * dpiScale, disp.y * 0.42f);
     const float deadZone = outerR * (96.0f / 290.0f);
 
+    const int count = std::min(static_cast<int>(traps.size()), trap::kMaxWheelSlices);
+
+    auto cursor = [&]() {
+        POINT p{};
+        if (!GetCursorPos(&p)) return io.MousePos;
+        if (overlayHwnd) ScreenToClient(overlayHwnd, &p);
+        return ImVec2(static_cast<float>(p.x), static_cast<float>(p.y));
+    };
     // Slice under the live cursor. Read before a release is handled, so a fast flick counts too.
     auto pickUnderCursor = [&]() {
-        POINT curPt{};
-        ImVec2 mouse = io.MousePos;
-        if (GetCursorPos(&curPt)) {
-            if (overlayHwnd) ScreenToClient(overlayHwnd, &curPt);
-            mouse = ImVec2(static_cast<float>(curPt.x), static_cast<float>(curPt.y));
-        }
-        const int n = std::min(static_cast<int>(trap::trapsFor(openSide_).size()), kMaxSlices);
-        return pickSlice(mouse.x - center.x, mouse.y - center.y, n, deadZone);
+        const ImVec2 m = cursor();
+        const float dx = m.x - openedAt_.x, dy = m.y - openedAt_.y;
+        const float start = 8.0f * dpiScale;
+        if (dx * dx + dy * dy >= start * start) moved_ = true;
+        return moved_ ? pickSlice(m.x - center_.x, m.y - center_.y, count, deadZone) : -1;
     };
 
     // Handle open / close transitions
     if (!open_) {
-        if (triggerHeld && canOpen) {
+        if (triggerHeld && canOpen && count > 0) {
             open_ = true;
-            openSide_ = (userSide == 'b') ? 'b' : 'w';
+            moved_ = false;
             lastHovered_ = -1;
-            saveAndCenterCursor(overlayHwnd, center.x, center.y);
+            hoverAnim_.fill(0.0f);
+            openedAt_ = cursor();
+            // Around the cursor, but always whole on the screen
+            const float room = outerR + 14.0f * dpiScale;
+            auto fit = [room](float v, float size) {
+                return size <= room * 2.0f ? size * 0.5f : std::clamp(v, room, size - room);
+            };
+            center_ = ImVec2(fit(openedAt_.x, disp.x), fit(openedAt_.y, disp.y));
         }
     } else {
         const bool escDown = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
@@ -241,25 +256,20 @@ TrapWheelOutput TrapWheel::updateAndDraw(
             open_ = false;
             out.cancelled = true;
             swallowRight_ = rmbDown;
-            restoreCursor();
         } else if (!triggerHeld) {
             // Released: commit hovered slice if reachable or active
-            const auto traps = trap::trapsFor(openSide_);
-            const int count = static_cast<int>(traps.size());
             lastHovered_ = pickUnderCursor();
             if (lastHovered_ >= 0 && lastHovered_ < count) {
                 const trap::Trap* chosen = traps[static_cast<size_t>(lastHovered_)];
-                const bool isActive = (session.activeId() == chosen->id);
-                const bool reachable = isActive || session.isReachable(chosen->id);
-                if (reachable) {
+                if (session.activeId() == chosen->id || session.isReachable(chosen->id)) {
                     out.committed = true;
                     out.selectedId = chosen->id;
                 }
             }
             open_ = false;
-            restoreCursor();
         }
     }
+    const ImVec2 center = center_;
 
     // Animate open (0.14 s) and close (0.10 s) to exact endpoints 1.0f / 0.0f
     if (open_) {
@@ -277,8 +287,6 @@ TrapWheelOutput TrapWheel::updateAndDraw(
         return out;
     }
 
-    const auto traps = trap::trapsFor(openSide_);
-    const int count = std::min(static_cast<int>(traps.size()), kMaxSlices);
     if (count <= 0) return out;
 
     // Pick hovered slice using live cursor position while open
@@ -365,8 +373,8 @@ TrapWheelOutput TrapWheel::updateAndDraw(
         // Slice content centre
         const float contentR = (ringIn + sliceOut) * 0.50f;
         const ImVec2 sc(center.x + std::cos(midAngle) * contentR, center.y + std::sin(midAngle) * contentR);
-        // Safe horizontal width strictly inside the 60-degree wedge
-        const float maxTextW = std::max(54.0f * dpiScale, (contentR - 18.0f * dpiScale) * 0.78f);
+        // Safe horizontal width strictly inside the wedge
+        const float maxTextW = std::max(54.0f * dpiScale, (contentR - 18.0f * dpiScale) * (count > 6 ? 0.64f : 0.78f));
 
         const auto nameLines = wrapLines(fSemi, namePx, t->name, maxTextW, 2);
         const auto tagLines = wrapLines(fText, tagPx, t->tagline, maxTextW, 2);

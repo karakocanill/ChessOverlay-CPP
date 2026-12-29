@@ -2,6 +2,7 @@
 #include "input/hold_trigger.h"
 #include "overlay/hud_renderer.h"
 #include "overlay/hud_shared.h"
+#include "overlay/trap_wheel.h"
 #include "overlay/ui_kit.h"
 
 #include <algorithm>
@@ -198,7 +199,7 @@ void HudRenderer::drawControlPanel(OverlayConfig& cfg, const OverlayStatus& stat
 
         ImGui::SetCursorPos(ImVec2(x, px(kHeaderH)));
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(kPad), px(2.0f)));
-        ImGui::PushID(page_); // separate scroll position per page
+        ImGui::PushID(page_ == kView && trapEditor_.open ? kPageCount : page_); // separate scroll position per page
         ImGui::BeginChild("##page", ImVec2(w, size.y - px(kHeaderH + kFooterH)), ImGuiChildFlags_AlwaysUseWindowPadding);
         ImGui::PopStyleVar();
         switch (page_) {
@@ -206,7 +207,10 @@ void HudRenderer::drawControlPanel(OverlayConfig& cfg, const OverlayStatus& stat
             case kCoach:    drawCoachPage(cfg, status, actions); break;
             case kEngine:   drawEnginePage(cfg, status, actions); break;
             case kReview:   drawReviewPage(status, actions, dt, pieceTextures, mistakeBook); break;
-            case kView:     drawViewPage(cfg, actions); break;
+            case kView:
+                if (trapEditor_.open) drawTrapEditor(cfg, actions, dt, pieceTextures);
+                else drawViewPage(cfg, actions);
+                break;
             case kVision:   drawVisionPage(cfg, status, pieceTextures); break;
             case kFun:
                 actions.suppressEnterHotkey = true;
@@ -250,7 +254,10 @@ void HudRenderer::drawRail(ImVec2 pos, float height, const std::array<void*, 12>
         ImVec2 a(pos.x, pos.y + i * h);
         ImGui::SetCursorScreenPos(a);
         ImGui::PushID(i);
-        if (ImGui::InvisibleButton("##nav", ImVec2(w, h))) page_ = i;
+        if (ImGui::InvisibleButton("##nav", ImVec2(w, h))) {
+            page_ = i;
+            trapEditor_.open = false;
+        }
         bool hot = ImGui::IsItemHovered();
         float lift = ui::anim("lift", hot || page_ == i ? 1.0f : 0.0f);
         ImGui::PopID();
@@ -284,7 +291,7 @@ void HudRenderer::drawHeader(OverlayConfig& cfg, const OverlayStatus& status, fl
 
     float x = p.x + padL;
     if (!compact_) {
-        const char* title = kPages[page_].title;
+        const char* title = (page_ == kView && trapEditor_.open) ? "Tuzak çarkı" : kPages[page_].title;
         ImVec2 ts = ui::measure(ui::fontDisplay(), 26.0f, title);
         ui::drawText(dl, ui::fontDisplay(), 26.0f, ImVec2(x, cy - ts.y * 0.5f), ui::kIvory, title);
     } else {
@@ -904,7 +911,14 @@ void HudRenderer::drawViewPage(OverlayConfig& cfg, OverlayActions& actions) {
         const std::string keyName = input::triggerVkName(cfg.trapTriggerVk);
         ui::labelValue("Çark tuşu", capturingTrapKey_ ? "Tuş bekleniyor..." : keyName.c_str(),
             capturingTrapKey_ ? ui::kBoxwood : ui::kIvory);
-        if (ui::button(capturingTrapKey_ ? "İptal##trap_key" : "Değiştir##trap_key", ui::Btn::Normal, 110.0f, nullptr, 30.0f)) {
+        if (!capturingTrapKey_) {
+            if (ui::button("Çarkı düzenle ve tuzakları izle##trap_edit", ui::Btn::Primary, 270.0f, nullptr, 30.0f)) {
+                trapEditor_.open = true;
+                trapEditor_.message.clear();
+            }
+            ImGui::SameLine();
+        }
+        if (ui::button(capturingTrapKey_ ? "İptal##trap_key" : "Tuşu değiştir##trap_key", ui::Btn::Normal, 110.0f, nullptr, 30.0f)) {
             capturingTrapKey_ = !capturingTrapKey_;
             trapKeyError_.clear();
             if (capturingTrapKey_) {
@@ -954,6 +968,263 @@ void HudRenderer::drawViewPage(OverlayConfig& cfg, OverlayActions& actions) {
     }
     if (ui::toggleRow("bounds", "Tahta köşelerini işaretle", "Programın hangi alanı tahta olarak gördüğünü belli eder.", &cfg.showBoardBounds)) actions.configChanged = true;
     if (ui::toggleRow("snap", "Elle seçimi karelere oturt", "F3 ile çizdiğin kutuyu en yakın tahta sınırına hizalar.", &cfg.snapManualSelection, nullptr, false)) actions.configChanged = true;
+}
+
+// ================================================================ Tuzak çarkı
+
+void HudRenderer::loadTrapPreview(const trap::Trap& t, int line) {
+    TrapEditor& ed = trapEditor_;
+    ed.shown = &t;
+    ed.line = std::clamp(line, 0, static_cast<int>(t.lines.size()) - 1);
+    ed.step = 0;
+    ed.slide = 1.0f;
+    ed.wait = 0.0f;
+    ed.playing = true;
+    ed.states.assign(1, BoardState::startingPosition());
+    for (const auto& uci : t.lines[static_cast<size_t>(ed.line)]) {
+        BoardState next;
+        if (!ed.states.back().afterMove(uci, next)) break;
+        ed.states.push_back(next);
+    }
+}
+
+void HudRenderer::drawTrapPreviewBoard(float boardPx, const std::array<void*, 12>& pieceTextures) {
+    const TrapEditor& ed = trapEditor_;
+    const auto& moves = ed.shown->lines[static_cast<size_t>(ed.line)];
+    const bool flipped = ed.shown->side == 'b';
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float sq = boardPx / 8.0f;
+    auto at = [&](int r, int c) {
+        return ImVec2(p0.x + (flipped ? 7 - c : c) * sq, p0.y + (flipped ? 7 - r : r) * sq);
+    };
+
+    int fr = -1, fc = -1, tr = -1, tc = -1;
+    const bool hasLast = ed.step > 0 && uciToBoardRC(moves[static_cast<size_t>(ed.step - 1)].substr(0, 2), fr, fc) &&
+                         uciToBoardRC(moves[static_cast<size_t>(ed.step - 1)].substr(2, 2), tr, tc);
+    const bool sliding = hasLast && ed.slide < 1.0f;
+    const BoardState& pos = ed.states[static_cast<size_t>(sliding ? ed.step - 1 : ed.step)];
+
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            const bool light = ((r + c) % 2) == 0;
+            const bool last = hasLast && ((r == fr && c == fc) || (r == tr && c == tc));
+            const ImU32 base = last ? (light ? IM_COL32(246, 246, 118, 255) : IM_COL32(186, 202, 68, 255))
+                                    : (light ? IM_COL32(236, 236, 208, 255) : IM_COL32(115, 149, 82, 255));
+            const ImVec2 a = at(r, c);
+            dl->AddRectFilled(a, ImVec2(a.x + sq, a.y + sq), ui::col(base));
+        }
+    }
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            if (sliding && r == fr && c == fc) continue;
+            if (isPiece(pos.board[r][c])) drawPieceSprite(dl, at(r, c), sq, pos.board[r][c], pieceTextures);
+        }
+    }
+    if (sliding) {
+        const float e = 1.0f - std::pow(1.0f - ed.slide, 3.0f);
+        const ImVec2 a = at(fr, fc), b = at(tr, tc);
+        drawPieceSprite(dl, ImVec2(a.x + (b.x - a.x) * e, a.y + (b.y - a.y) * e), sq, pos.board[fr][fc], pieceTextures);
+    } else if (ed.step < static_cast<int>(ed.states.size()) - 1 && pos.sideToMove == ed.shown->side) {
+        // The user's next move, in the same gold as on the real board
+        const std::string& uci = moves[static_cast<size_t>(ed.step)];
+        if (uciToBoardRC(uci.substr(0, 2), fr, fc) && uciToBoardRC(uci.substr(2, 2), tr, tc)) {
+            const ImVec2 a = at(fr, fc), b = at(tr, tc);
+            drawArrow(dl, ImVec2(a.x + sq * 0.5f, a.y + sq * 0.5f), ImVec2(b.x + sq * 0.5f, b.y + sq * 0.5f),
+                      ui::col(ui::kBoxwood), sq * 0.15f, sq * 0.34f, uci.size() >= 5 ? uci[4] : 0, 0);
+        }
+    }
+    ImGui::Dummy(ImVec2(boardPx, boardPx));
+}
+
+void HudRenderer::drawTrapEditor(OverlayConfig& cfg, OverlayActions& actions, float dt, const std::array<void*, 12>& pieceTextures) {
+    TrapEditor& ed = trapEditor_;
+    if (ui::button("Geri##trap_back", ui::Btn::Normal, 84.0f, nullptr, 38.0f)) {
+        ed.open = false;
+        return;
+    }
+    ImGui::SameLine();
+    static const char* const kSides[2] = {"Beyazken", "Siyahken"};
+    if (ui::segmented("trap_side", kSides, 2, &ed.side)) {
+        ed.shown = nullptr;
+        ed.message.clear();
+    }
+    const char side = ed.side == 1 ? 'b' : 'w';
+    std::string& ids = ed.side == 1 ? cfg.trapWheelBlack : cfg.trapWheelWhite;
+    std::vector<const trap::Trap*> wheel = trap::wheelTraps(ids, side);
+    if (!ed.shown) loadTrapPreview(*wheel.front(), 0);
+    auto store = [&]() {
+        ids = trap::wheelIds(wheel);
+        actions.configChanged = true;
+        ed.message.clear();
+    };
+
+    // Preview clock: slide, pause to look, next move
+    const int last = static_cast<int>(ed.states.size()) - 1;
+    if (ed.slide < 1.0f) {
+        ed.slide = std::min(1.0f, ed.slide + dt * 3.6f);
+    } else if (ed.playing) {
+        ed.wait += dt;
+        if (ed.step >= last) {
+            ed.playing = false;
+        } else if (ed.wait >= 0.8f) {
+            ed.wait = 0.0f;
+            ed.slide = 0.0f;
+            ++ed.step;
+        }
+    }
+
+    ui::gap(14.0f);
+    const float full = ImGui::GetContentRegionAvail().x;
+    const float pic = std::min(px(292.0f), (full - px(20.0f)) * 0.5f);
+    const ImVec2 row = ImGui::GetCursorScreenPos();
+
+    // Left: the wheel. A click picks the slice to look at or to move.
+    int slot = -1;
+    for (int i = 0; i < static_cast<int>(wheel.size()); ++i) if (wheel[static_cast<size_t>(i)] == ed.shown) slot = i;
+    const ImVec2 wc(row.x + pic * 0.5f, row.y + pic * 0.5f);
+    const bool clicked = ImGui::InvisibleButton("##trap_wheel_pic", ImVec2(pic, pic));
+    int hovered = -1;
+    if (ImGui::IsItemHovered()) {
+        const ImVec2 m = ImGui::GetIO().MousePos;
+        const float dx = m.x - wc.x, dy = m.y - wc.y;
+        if (dx * dx + dy * dy <= pic * pic * 0.25f) {
+            hovered = overlay::pickSlice(dx, dy, static_cast<int>(wheel.size()), pic * 0.135f);
+        }
+    }
+    if (clicked && hovered >= 0) {
+        slot = hovered;
+        loadTrapPreview(*wheel[static_cast<size_t>(slot)], 0);
+    }
+    overlay::drawWheelPreview(ImGui::GetWindowDrawList(), wc, pic * 0.5f, wheel, ed.shown->id, hovered, pieceTextures);
+
+    // Right: the line on a board
+    const float bx = row.x + full - pic;
+    ImGui::SetCursorScreenPos(ImVec2(bx, row.y));
+    drawTrapPreviewBoard(pic, pieceTextures);
+
+    // Buttons below both pictures
+    const float by = row.y + pic + px(10.0f);
+    ImGui::SetCursorScreenPos(ImVec2(row.x, by));
+    if (slot >= 0) {
+        const int n = static_cast<int>(wheel.size());
+        int moveTo = -1;
+        if (ui::iconButton("##slot_prev", ui::Icon::Prev, "Çarkta bir önceki yere al")) moveTo = (slot + n - 1) % n;
+        ImGui::SameLine(0.0f, px(4.0f));
+        if (ui::iconButton("##slot_next", ui::Icon::Next, "Çarkta bir sonraki yere al")) moveTo = (slot + 1) % n;
+        if (moveTo >= 0) {
+            std::swap(wheel[static_cast<size_t>(slot)], wheel[static_cast<size_t>(moveTo)]);
+            store();
+        }
+        ui::drawText(ImGui::GetWindowDrawList(), ui::fontText(), 14.0f, ImVec2(row.x + px(78.0f), by + px(8.0f)), ui::kMuted, "yerini kaydır");
+    }
+    ImGui::SetCursorScreenPos(ImVec2(row.x + pic - px(126.0f), by));
+    if (ui::button("Varsayılan çark##trap_reset", ui::Btn::Quiet, 126.0f, nullptr, 34.0f)) {
+        wheel = trap::wheelTraps("", side);
+        store();
+    }
+
+    ImGui::SetCursorScreenPos(ImVec2(bx, by));
+    auto jump = [&](int step, bool slide) {
+        ed.playing = false;
+        ed.wait = 0.0f;
+        ed.step = std::clamp(step, 0, last);
+        ed.slide = slide ? 0.0f : 1.0f;
+    };
+    if (ui::iconButton("##tp_first", ui::Icon::First, "Başa dön")) jump(0, false);
+    ImGui::SameLine(0.0f, px(4.0f));
+    if (ui::iconButton("##tp_prev", ui::Icon::Prev, "Önceki hamle")) jump(ed.step - 1, false);
+    ImGui::SameLine(0.0f, px(4.0f));
+    if (ui::iconButton("##tp_play", ed.playing ? ui::Icon::Pause : ui::Icon::Play, ed.playing ? "Durdur" : "Oynat")) {
+        if (!ed.playing && ed.step >= last) jump(0, false);
+        ed.playing = !ed.playing;
+    }
+    ImGui::SameLine(0.0f, px(4.0f));
+    if (ui::iconButton("##tp_next", ui::Icon::Next, "Sonraki hamle") && ed.step < last) jump(ed.step + 1, true);
+    {
+        const auto& moves = ed.shown->lines[static_cast<size_t>(ed.line)];
+        char buf[64];
+        if (ed.step == 0) std::snprintf(buf, sizeof(buf), "%d hamle", last);
+        else std::snprintf(buf, sizeof(buf), "%d/%d  %s", ed.step, last, trap::readableMove(moves[static_cast<size_t>(ed.step - 1)]).c_str());
+        ui::drawTextRight(ImGui::GetWindowDrawList(), ui::fontSemi(), 15.0f, ImVec2(row.x + full, by + px(8.0f)), ui::kText, buf);
+    }
+    ImGui::SetCursorScreenPos(ImVec2(row.x, by));
+    ImGui::Dummy(ImVec2(full, px(34.0f)));
+
+    // What the shown trap does, and how the opponent can answer
+    ui::gap(12.0f);
+    ui::heading(ed.shown->name);
+    ui::hint(ed.shown->goal);
+    const int variants = static_cast<int>(ed.shown->lines.size());
+    if (variants > 1) {
+        ui::gap(8.0f);
+        ui::alignSmall();
+        ui::label(ui::fontText(), 15.0f, ui::kMuted, "Rakibin cevabı");
+        for (int i = 0; i < variants; ++i) {
+            char lbl[24];
+            std::snprintf(lbl, sizeof(lbl), "%d##variant%d", i + 1, i);
+            ImGui::SameLine(0.0f, px(6.0f));
+            if (ui::smallButton(lbl, i == ed.line)) loadTrapPreview(*ed.shown, i);
+        }
+    }
+
+    // Every trap of this side: the box puts it on the wheel, the name shows it on the board
+    ui::gap(16.0f);
+    char count[48];
+    std::snprintf(count, sizeof(count), "%d / %d dilim", static_cast<int>(wheel.size()), trap::kMaxWheelSlices);
+    ui::labelValue("Çarkta olacak tuzaklar", count);
+    if (!ed.message.empty()) ui::note(ui::kBoxwood, ed.message.c_str());
+    ui::gap(8.0f);
+    const auto all = trap::trapsFor(side);
+    const ImVec2 lp = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float colW = (full - px(16.0f)) * 0.5f, rowH = px(46.0f);
+    const int rows = (static_cast<int>(all.size()) + 1) / 2;
+    for (int i = 0; i < static_cast<int>(all.size()); ++i) {
+        const trap::Trap* t = all[static_cast<size_t>(i)];
+        const auto it = std::find(wheel.begin(), wheel.end(), t);
+        const bool on = it != wheel.end();
+        const ImVec2 a(lp.x + (i / rows) * (colW + px(16.0f)), lp.y + (i % rows) * rowH);
+        ImGui::PushID(t->id);
+        ImGui::SetCursorScreenPos(a);
+        const bool toggled = ImGui::InvisibleButton("box", ImVec2(px(38.0f), rowH - px(4.0f)));
+        const bool boxHot = ImGui::IsItemHovered();
+        ImGui::SetCursorScreenPos(ImVec2(a.x + px(38.0f), a.y));
+        const bool show = ImGui::InvisibleButton("name", ImVec2(colW - px(38.0f), rowH - px(4.0f)));
+        const bool nameHot = ImGui::IsItemHovered();
+        ImGui::PopID();
+
+        if (t == ed.shown || nameHot) {
+            dl->AddRectFilled(a, ImVec2(a.x + colW, a.y + rowH - px(4.0f)), ui::col(t == ed.shown ? ui::kControl : ui::kCard), px(8.0f));
+        }
+        const float s = px(18.0f);
+        const ImVec2 b(a.x + px(10.0f), a.y + (rowH - px(4.0f) - s) * 0.5f);
+        if (on) {
+            dl->AddRectFilled(b, ImVec2(b.x + s, b.y + s), ui::col(boxHot ? ui::kIvoryHot : ui::kIvory), px(4.0f));
+            const ImVec2 tick[3] = {{b.x + s * 0.24f, b.y + s * 0.52f}, {b.x + s * 0.43f, b.y + s * 0.71f}, {b.x + s * 0.77f, b.y + s * 0.30f}};
+            dl->AddPolyline(tick, 3, ui::col(ui::kInk), 0, px(2.0f));
+        } else {
+            dl->AddRect(b, ImVec2(b.x + s, b.y + s), ui::col(boxHot ? ui::kIvory : ui::kMuted), px(4.0f), 0, px(1.4f));
+        }
+        ui::drawTextFit(dl, ui::fontSemi(), 15.0f, ImVec2(a.x + px(40.0f), a.y + px(3.0f)), colW - px(48.0f), ui::kText, t->name);
+        ui::drawTextFit(dl, ui::fontText(), 13.5f, ImVec2(a.x + px(40.0f), a.y + px(21.0f)), colW - px(48.0f), ui::kMuted, t->tagline);
+
+        if (show) loadTrapPreview(*t, 0);
+        if (toggled) {
+            if (on && static_cast<int>(wheel.size()) <= trap::kMinWheelSlices) {
+                ed.message = "Çarkta en az 2 tuzak kalmalı.";
+            } else if (!on && static_cast<int>(wheel.size()) >= trap::kMaxWheelSlices) {
+                ed.message = "Çark dolu. Önce bir tuzağın işaretini kaldır.";
+            } else {
+                if (on) wheel.erase(it);
+                else wheel.push_back(t);
+                store();
+                loadTrapPreview(*t, 0);
+            }
+        }
+    }
+    ImGui::SetCursorScreenPos(lp);
+    ImGui::Dummy(ImVec2(full, rows * rowH));
 }
 
 // ================================================================ Tarama
