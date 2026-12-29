@@ -1,6 +1,7 @@
 #pragma once
 
 #include "analysis/game_analyzer.h"
+#include "analysis/mistake_book.h"
 #include "engine/stockfish_uci.h"
 
 #include <functional>
@@ -22,10 +23,13 @@ public:
 
     void reset();
     void addMove(const PlyRecord& ply);
-    // Grades what it can. Returns true when something changed.
-    bool update(const Lookup& lookup);
+    // Grades what it can. When userSide is 'w' or 'b', mistakes/blunders by that side are collected.
+    // Returns true when something changed.
+    bool update(const Lookup& lookup, char userSide = 0);
     // Positions that still have to be searched before the waiting moves can be graded.
     std::vector<std::string> missing(const Lookup& lookup) const;
+    // Hands over collected user mistakes since the last call.
+    std::vector<MistakeSample> takeMistakes();
 
     const MoveVerdict& last() const { return last_; }
     int gradedMoves(bool white) const { return count_[white]; }
@@ -36,6 +40,7 @@ public:
 
 private:
     std::vector<PlyRecord> waiting_;
+    std::vector<MistakeSample> mistakes_;
     MoveVerdict last_;
     double sum_[2]{};
     int count_[2]{};

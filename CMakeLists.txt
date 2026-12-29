@@ -32,6 +32,7 @@ set(APP_SOURCES
     "src/analysis/game_analyzer.cpp"
     "src/analysis/hint_ladder.cpp"
     "src/analysis/live_review.cpp"
+    "src/analysis/mistake_book.cpp"
     "src/analysis/move_stabilizer.cpp"
     "src/analysis/player_analyzer.cpp"
     "src/vision/board_detector.cpp"

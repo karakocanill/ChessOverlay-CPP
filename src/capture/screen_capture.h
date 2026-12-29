@@ -19,6 +19,22 @@ struct CaptureRegion {
     int x = 0, y = 0, w = 0, h = 0; // w == 0: whole screen
 };
 
+struct ScreenRect {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    bool active = false;
+};
+
+// Converts an overlay client-space rectangle into virtual-screen coordinates.
+ScreenRect overlayClientRectToScreen(float x, float y, float w, float h, bool active,
+                                     int overlayOriginX, int overlayOriginY);
+
+// Blacks out the region of `frame` covered by `rect` (in virtual-screen coordinates),
+// converting with frame.originX/originY and clamping to frame bounds.
+void blackoutScreenRect(FrameBGRA& frame, const ScreenRect& rect);
+
 class ScreenCapture {
 public:
     ScreenCapture() = default;

@@ -6,6 +6,7 @@
 #include <dwmapi.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 struct ScreenCapture::DxgiImpl {
@@ -421,4 +422,48 @@ bool ScreenCapture::captureGdi(FrameBGRA& outFrame, const CaptureRegion& region)
         }
     }
     return ok == TRUE;
+}
+
+ScreenRect overlayClientRectToScreen(float x, float y, float w, float h, bool active,
+                                     int overlayOriginX, int overlayOriginY) {
+    ScreenRect out{};
+    if (!active || w <= 0.0f || h <= 0.0f) return out;
+    const int x0 = overlayOriginX + static_cast<int>(std::floor(x));
+    const int y0 = overlayOriginY + static_cast<int>(std::floor(y));
+    const int x1 = overlayOriginX + static_cast<int>(std::ceil(x + w));
+    const int y1 = overlayOriginY + static_cast<int>(std::ceil(y + h));
+    if (x1 <= x0 || y1 <= y0) return out;
+    out.x = x0;
+    out.y = y0;
+    out.w = x1 - x0;
+    out.h = y1 - y0;
+    out.active = true;
+    return out;
+}
+
+void blackoutScreenRect(FrameBGRA& frame, const ScreenRect& rect) {
+    if (!rect.active || rect.w <= 0 || rect.h <= 0 || frame.empty()) return;
+    if (frame.data.size() < static_cast<size_t>(frame.width) * static_cast<size_t>(frame.height) * 4) return;
+
+    const int64_t fx0 = static_cast<int64_t>(rect.x) - static_cast<int64_t>(frame.originX);
+    const int64_t fy0 = static_cast<int64_t>(rect.y) - static_cast<int64_t>(frame.originY);
+    const int64_t fx1 = fx0 + static_cast<int64_t>(rect.w);
+    const int64_t fy1 = fy0 + static_cast<int64_t>(rect.h);
+
+    const int x0 = static_cast<int>(std::clamp<int64_t>(fx0, 0, frame.width));
+    const int y0 = static_cast<int>(std::clamp<int64_t>(fy0, 0, frame.height));
+    const int x1 = static_cast<int>(std::clamp<int64_t>(fx1, 0, frame.width));
+    const int y1 = static_cast<int>(std::clamp<int64_t>(fy1, 0, frame.height));
+    if (x1 <= x0 || y1 <= y0) return;
+
+    for (int y = y0; y < y1; ++y) {
+        uint8_t* row = frame.data.data() + (static_cast<size_t>(y) * frame.width + x0) * 4;
+        for (int x = x0; x < x1; ++x) {
+            row[0] = 0;
+            row[1] = 0;
+            row[2] = 0;
+            row[3] = 255;
+            row += 4;
+        }
+    }
 }

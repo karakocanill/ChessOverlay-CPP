@@ -3,6 +3,7 @@
 #include "analysis/game_analyzer.h"
 #include "analysis/hint_ladder.h"
 #include "analysis/live_review.h"
+#include "analysis/mistake_book.h"
 #include "analysis/move_stabilizer.h"
 #include "analysis/player_analyzer.h"
 #include "capture/screen_capture.h"
@@ -33,6 +34,7 @@
 #include <iomanip>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <utility>
@@ -1364,6 +1366,451 @@ int runSelfTest() {
         std::cout << "[PASS] HintLadder: resets, leak-free filtering, stage 3 restore, all hintIdea categories\n";
     }
 
+    // 18. Mistake Practice ("Hata tekrarı"): recording, store, spaced repetition, judging, blackout
+    {
+        auto fail = [](const char* what) { std::cerr << "[FAIL] MistakePractice: " << what << "\n"; return 1; };
+
+        // 18a. Recording: user's side only, right data, good moves & invalid lines filtered
+        {
+            BoardState s0 = BoardState::startingPosition(), s1, s2;
+            s0.afterMove("g2g4", s1); // White blunder
+            s1.afterMove("e7e5", s2); // Black good reply
+            BoardState s3;
+            s2.afterMove("f2f3", s3); // White blunder #2
+
+            ParsedGame g;
+            recordLivePly(s0, s1, g);
+            recordLivePly(s1, s2, g);
+            recordLivePly(s2, s3, g);
+
+            const LiveReview::Lookup look = [&](const std::string& f, AnalysisResult& r) {
+                if (f == s0.toFen()) {
+                    PvLine l0, lBad1, lBad2, l1;
+                    l0.rank = 1; l0.uciMove = "e2e4"; l0.scoreCp = 30;
+                    lBad1.rank = 2; lBad1.uciMove = ""; lBad1.scoreCp = 25;
+                    lBad2.rank = 3; lBad2.uciMove = "e2e5"; lBad2.scoreCp = 24; // Illegal
+                    l1.rank = 4; l1.uciMove = "d2d4"; l1.scoreCp = 10;
+                    r.lines = {l0, lBad1, lBad2, l1};
+                    return true;
+                }
+                if (f == s1.toFen()) {
+                    PvLine l0;
+                    l0.rank = 1; l0.uciMove = "e7e5"; l0.scoreCp = 350; // White lost huge win%
+                    r.lines = {l0};
+                    return true;
+                }
+                if (f == s2.toFen()) {
+                    PvLine l0;
+                    l0.rank = 1; l0.uciMove = "d2d4"; l0.scoreCp = -250;
+                    r.lines = {l0};
+                    return true;
+                }
+                if (f == s3.toFen()) {
+                    PvLine l0;
+                    l0.rank = 1; l0.uciMove = "d8h4"; l0.isMate = true; l0.mateIn = 1;
+                    r.lines = {l0};
+                    return true;
+                }
+                return false;
+            };
+
+            LiveReview rev;
+            rev.addMove(g.plies[0]); // White blunder
+            rev.addMove(g.plies[1]); // Black best move
+            if (!rev.update(look, 'w')) return fail("LiveReview update(w) failed");
+            auto mW = rev.takeMistakes();
+            if (mW.size() != 1) return fail("expected exactly 1 mistake for White");
+            if (!rev.takeMistakes().empty()) return fail("takeMistakes did not drain");
+            if (mW[0].beforeFen != s0.toFen() || mW[0].playedUci != "g2g4" ||
+                mW[0].cls != MoveClass::Blunder || mW[0].winLoss <= 20.0 ||
+                mW[0].lines.size() != 2 || mW[0].lines[0].uci != "e2e4" ||
+                mW[0].lines[1].uci != "d2d4" || mW[0].lines[0].loss != 0.0 || mW[0].lines[1].loss <= 0.0 ||
+                mW[0].bestWinPct <= 50.0) {
+                return fail("recorded mistake data mismatch");
+            }
+
+            // Opponent blunder must NOT be recorded when userSide is Black
+            LiveReview revOpp;
+            revOpp.addMove(g.plies[0]); // White blunder, but user is Black
+            if (!revOpp.update(look, 'b') || !revOpp.takeMistakes().empty()) {
+                return fail("opponent blunder was recorded");
+            }
+
+            // Good move by user must NOT be recorded
+            LiveReview revGood;
+            revGood.addMove(g.plies[1]); // Black best move, user is Black
+            if (!revGood.update(look, 'b') || !revGood.takeMistakes().empty()) {
+                return fail("good move was recorded");
+            }
+
+            // Mistake (10 < loss <= 20) by Black when userSide is Black must be recorded as MoveClass::Mistake
+            {
+                BoardState b0 = BoardState::startingPosition(), b1, b2;
+                b0.afterMove("e2e4", b1);
+                b1.afterMove("a7a6", b2);
+                ParsedGame bg;
+                recordLivePly(b0, b1, bg);
+                recordLivePly(b1, b2, bg);
+                const LiveReview::Lookup mistakeLook = [&](const std::string& f, AnalysisResult& r) {
+                    if (f == b1.toFen()) {
+                        PvLine l0, l1;
+                        l0.rank = 1; l0.uciMove = "e7e5"; l0.scoreCp = 0;    // 50.0%
+                        l1.rank = 2; l1.uciMove = "a7a6"; l1.scoreCp = -170; // ~34.8%, loss ~15.2% -> Mistake
+                        r.lines = {l0, l1};
+                        return true;
+                    }
+                    return false;
+                };
+                LiveReview revMistake;
+                revMistake.addMove(bg.plies[1]);
+                if (!revMistake.update(mistakeLook, 'b')) return fail("Mistake update(b) failed");
+                auto mB = revMistake.takeMistakes();
+                if (mB.size() != 1 || mB[0].cls != MoveClass::Mistake || mB[0].playedUci != "a7a6") {
+                    return fail("Black Mistake not recorded with MoveClass::Mistake");
+                }
+            }
+
+            // Invalid/empty engine lines or illegal played move must NOT be recorded
+            LiveReview revBad;
+            PlyRecord badPly = g.plies[0];
+            badPly.uci = "h1h8"; // Illegal and not in before.lines -> evaluates as Blunder, rejected by afterMove
+            revBad.addMove(badPly);
+            revBad.update(look, 'w');
+            if (!revBad.takeMistakes().empty()) return fail("illegal played move was recorded");
+
+            LiveReview revNoLines;
+            revNoLines.addMove(g.plies[0]);
+            const LiveReview::Lookup badLinesLook = [&](const std::string& f, AnalysisResult& r) {
+                if (f == s0.toFen()) {
+                    PvLine bad; bad.uciMove = "a1a8"; bad.scoreCp = 30; // Illegal line only
+                    r.lines = {bad};
+                    return true;
+                }
+                return look(f, r);
+            };
+            revNoLines.update(badLinesLook, 'w');
+            if (!revNoLines.takeMistakes().empty()) return fail("record without valid lines was stored");
+
+            // Fallback when mySideOf == 0 (myColor == 3): use bottom side
+            OverlayConfig bothCfg;
+            bothCfg.myColor = 3;
+            bothCfg.flipped = false;
+            char side = mySideOf(bothCfg);
+            if (side == 0) side = bothCfg.flipped ? 'b' : 'w';
+            if (side != 'w') return fail("myColor==3 unflipped fallback not white");
+            bothCfg.flipped = true;
+            side = mySideOf(bothCfg);
+            if (side == 0) side = bothCfg.flipped ? 'b' : 'w';
+            if (side != 'b') return fail("myColor==3 flipped fallback not black");
+        }
+
+        // 18b & 18c. MistakeBook: round-trip, broken lines, unreadable file, duplicates, 200 limit, spaced repetition
+        {
+            fs::path tmpDir = fs::temp_directory_path() / "chess_overlay_test_mistakes";
+            std::error_code ec;
+            fs::remove_all(tmpDir, ec);
+            fs::create_directories(tmpDir, ec);
+
+            const fs::path bookPath = tmpDir / "hata_tekrari.txt";
+            const int64_t T = 1700000000;
+
+            MistakeSample sA;
+            sA.beforeFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+            sA.playedUci = "g2g4";
+            sA.cls = MoveClass::Blunder;
+            sA.winLoss = 25.0;
+            sA.bestWinPct = 53.0;
+            sA.lines = {{"e2e4", 0.0}, {"d2d4", 1.2}};
+
+            MistakeSample sB;
+            sB.beforeFen = "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 1";
+            sB.playedUci = "f7f5";
+            sB.cls = MoveClass::Mistake;
+            sB.winLoss = 14.0;
+            sB.bestWinPct = 49.0;
+            sB.lines = {{"e7e5", 0.0}, {"c7c5", 0.8}};
+
+            {
+                MistakeBook book(bookPath.string());
+                if (book.readFailed()) return fail("fresh MistakeBook marked readFailed");
+                if (!book.addMistake(sA, T) || !book.addMistake(sB, T)) return fail("addMistake failed");
+                if (book.totalCount() != 2 || book.dueCount(T) != 2 || book.learnedCount() != 0) {
+                    return fail("initial counts wrong");
+                }
+
+                // Duplicate with different move counters raises seen and makes it due now
+                MistakeSample sADup = sA;
+                sADup.beforeFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 4 12";
+                if (!book.addMistake(sADup, T + 10)) return fail("duplicate addMistake failed");
+                if (book.totalCount() != 2) return fail("duplicate created second record");
+                auto recs = book.allRecords();
+                auto itA = std::find_if(recs.begin(), recs.end(),
+                    [&](const MistakeRecord& r) { return r.key == StockfishUCI::positionKey(sA.beforeFen); });
+                if (itA == recs.end() || itA->seen != 2 || itA->dueAt != T + 10) {
+                    return fail("duplicate did not bump seen/dueAt");
+                }
+            }
+
+            // Round-trip reload + broken lines tolerance
+            {
+                std::ofstream app(bookPath, std::ios::app | std::ios::binary);
+                app << "this is a broken line\n";
+                app << "invalid_fen\tg2g4\t8\t25.0\t53.0\t0\t1\t0\t100\t100\t99\te2e4:0.0\n";
+                app << sA.beforeFen << "\tg2g4\t8\t250.0\t53.0\t0\t1\t9\t100\t100\t99\te2e4:0.0\n"; // out-of-range
+            }
+            {
+                MistakeBook reloaded(bookPath.string());
+                if (reloaded.readFailed() || reloaded.totalCount() != 2) {
+                    return fail("round-trip with broken lines failed");
+                }
+                MistakeRecord picked;
+                if (!reloaded.pickDue(T + 10, picked) || picked.key != StockfishUCI::positionKey(sB.beforeFen)) {
+                    return fail("expected sB due before sA (dueAt T < T+10)");
+                }
+            }
+
+            // Unreadable file must NEVER be overwritten
+            {
+                const fs::path lockedPath = tmpDir / "locked.txt";
+                const std::string sentinel = "DO_NOT_OVERWRITE_SENTINEL\n";
+                {
+                    std::ofstream out(lockedPath, std::ios::binary | std::ios::trunc);
+                    out << sentinel;
+                }
+                HANDLE hLock = CreateFileW(
+                    lockedPath.c_str(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0, // Exclusive lock: no read/write sharing
+                    nullptr,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    nullptr
+                );
+                if (hLock == INVALID_HANDLE_VALUE) return fail("could not lock test file");
+                MistakeBook lockedBook(lockedPath.string());
+                const bool failedRead = lockedBook.readFailed();
+                const bool saved = lockedBook.addMistake(sA, T);
+                CloseHandle(hLock);
+                std::ifstream in(lockedPath, std::ios::binary);
+                std::ostringstream ss;
+                ss << in.rdbuf();
+                const std::string contents = ss.str();
+                if (!failedRead || saved || contents != sentinel) {
+                    return fail("unreadable file was overwritten or not detected");
+                }
+            }
+
+            // Level and due rules with fake times
+            {
+                MistakeBook sr((tmpDir / "sr.txt").string());
+                sr.addMistake(sA, T);
+                sr.addMistake(sB, T);
+                const std::string keyA = StockfishUCI::positionKey(sA.beforeFen);
+                const std::string keyB = StockfishUCI::positionKey(sB.beforeFen);
+
+                MistakeRecord p;
+                if (!sr.pickDue(T, p) || p.key != keyA) return fail("sr initial pick should be A");
+
+                // Wrong try puts A to level 0, due now, behind B
+                sr.recordFailure(keyA, T);
+                if (sr.dueCount(T) != 2 || !sr.pickDue(T, p) || p.key != keyB) {
+                    return fail("failed record not moved behind other due records");
+                }
+
+                // Hint solve on B: does not raise level, due in 1 day
+                sr.recordSuccess(keyB, T, true);
+                if (sr.dueCount(T) != 1 || sr.nextDueTime(T) != T) return fail("after hint solve on B, A should be due");
+                {
+                    auto recs = sr.allRecords();
+                    auto itB = std::find_if(recs.begin(), recs.end(), [&](const MistakeRecord& r) { return r.key == keyB; });
+                    if (itB == recs.end() || itB->level != 0 || itB->dueAt != T + MistakeBook::kSecondsPerDay) {
+                        return fail("hint solve changed level or wrong dueAt");
+                    }
+                }
+
+                // Clean solves on A: 1, 3, 7, 21 days; level 4 = learned, not asked again
+                const int expectedDays[4] = {1, 3, 7, 21};
+                int64_t curT = T;
+                for (int step = 0; step < 4; ++step) {
+                    if (!sr.recordSuccess(keyA, curT, false)) return fail("recordSuccess failed");
+                    const int64_t expectedDue = curT + static_cast<int64_t>(expectedDays[step]) * MistakeBook::kSecondsPerDay;
+                    auto recs = sr.allRecords();
+                    auto itA = std::find_if(recs.begin(), recs.end(), [&](const MistakeRecord& r) { return r.key == keyA; });
+                    if (itA == recs.end() || itA->level != step + 1 || itA->dueAt != expectedDue) {
+                        return fail("spaced repetition interval mismatch");
+                    }
+                    if (step < 3) {
+                        if (sr.dueCount(expectedDue - 1) != (expectedDue - 1 >= T + MistakeBook::kSecondsPerDay ? 1 : 0)) {
+                            return fail("record became due too early");
+                        }
+                    }
+                    curT = expectedDue;
+                }
+                if (sr.learnedCount() != 1) return fail("level 4 not counted as learned");
+                // Even 1000 days later, learned A must not be picked
+                sr.remove(keyB);
+                if (sr.dueCount(curT + 1000 * MistakeBook::kSecondsPerDay) != 0 ||
+                    sr.pickDue(curT + 1000 * MistakeBook::kSecondsPerDay, p)) {
+                    return fail("learned level-4 position was asked again");
+                }
+            }
+
+            // 200-record limit: drop solved-most / oldest first
+            {
+                MistakeBook lim((tmpDir / "limit.txt").string());
+                std::vector<std::string> keys;
+                int64_t ts = T;
+                // Generate 205 distinct legal FENs with white king a1, black king h8, white rook + black rook
+                for (int wr = 0; wr < 8 && keys.size() < 205; ++wr) {
+                    for (int wc = 0; wc < 8 && keys.size() < 205; ++wc) {
+                        if (wr == 7 && wc == 0) continue; // White king
+                        if (wr == 0 && wc == 7) continue; // Black king
+                        if (wr == 0 || wc == 7) continue; // Avoid giving check to black king on h8
+                        for (int bc = 0; bc < 7 && keys.size() < 205; ++bc) {
+                            int br = 4;
+                            if (br == wr && bc == wc) continue;
+                            BoardState bs;
+                            for (int r = 0; r < 8; ++r)
+                                for (int c = 0; c < 8; ++c) bs.board[r][c] = '.';
+                            bs.board[7][0] = 'K';
+                            bs.board[0][7] = 'k';
+                            bs.board[wr][wc] = 'R';
+                            bs.board[br][bc] = 'n';
+                            bs.sideToMove = 'w';
+                            bs.castling = "-";
+                            if (!bs.validateForStockfish().valid) continue;
+                            auto targets = legalTargetsFrom(bs, 7, 0);
+                            if (targets.empty()) continue;
+                            std::string move = {
+                                'a', '1',
+                                static_cast<char>('a' + targets[0].second),
+                                static_cast<char>('8' - targets[0].first)
+                            };
+                            MistakeSample ms;
+                            ms.beforeFen = bs.toFen();
+                            ms.playedUci = move;
+                            ms.cls = MoveClass::Mistake;
+                            ms.winLoss = 12.0;
+                            ms.bestWinPct = 90.0;
+                            ms.lines = {{move, 0.0}};
+                            if (!lim.addMistake(ms, ts)) return fail("limit addMistake failed");
+                            const std::string k = StockfishUCI::positionKey(ms.beforeFen);
+                            keys.push_back(k);
+                            // Promote key #50 to level 4 (learned) and key #60 to level 2
+                            if (keys.size() == 51) {
+                                for (int s = 0; s < 4; ++s) lim.recordSuccess(k, ts, false);
+                            } else if (keys.size() == 61) {
+                                for (int s = 0; s < 2; ++s) lim.recordSuccess(k, ts, false);
+                            }
+                            ts += 10;
+                        }
+                    }
+                }
+                if (keys.size() != 205 || lim.totalCount() != static_cast<int>(MistakeBook::kMaxRecords)) {
+                    return fail("200-record cap not enforced");
+                }
+                auto hasKey = [&](const std::string& k) {
+                    auto all = lim.allRecords();
+                    return std::any_of(all.begin(), all.end(), [&](const MistakeRecord& r) { return r.key == k; });
+                };
+                // Solved-most (#50 level 4, #60 level 2) and oldest level-0 (#0, #1, #2) must be dropped; newest kept
+                if (hasKey(keys[50]) || hasKey(keys[60]) || hasKey(keys[0]) || hasKey(keys[1]) || hasKey(keys[2]) ||
+                    !hasKey(keys[3]) || !hasKey(keys.back())) {
+                    return fail("eviction did not drop solved-most / oldest first");
+                }
+            }
+
+            fs::remove_all(tmpDir, ec);
+        }
+
+        // 18d. Judging every outcome
+        {
+            MistakeRecord rec;
+            rec.beforeFen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
+            rec.playedUci = "g2g4";
+            rec.bestWinPct = 53.0;
+            rec.lines = {{"e2e4", 0.0}, {"d2d4", 4.5}, {"h2h4", 6.5}};
+
+            if (judgePracticeTry(rec, "e2e5").verdict != TryVerdict::Illegal) return fail("illegal not rejected");
+            auto jBest = judgePracticeTry(rec, "e2e4");
+            if (jBest.verdict != TryVerdict::Right || !jBest.isBest) return fail("best move not Right+isBest");
+            auto jGood = judgePracticeTry(rec, "d2d4");
+            if (jGood.verdict != TryVerdict::Right || jGood.isBest) return fail("good move not Right+!isBest");
+            if (judgePracticeTry(rec, "h2h4").verdict != TryVerdict::Wrong) return fail("losing stored move not Wrong");
+            // Unstored move when worst stored > 5.0 -> Wrong
+            if (judgePracticeTry(rec, "g1f3").verdict != TryVerdict::Wrong) return fail("unstored with worst>5 not Wrong");
+
+            // Unstored move when worst stored <= 5.0 -> Unknown
+            rec.lines = {{"e2e4", 0.0}, {"d2d4", 3.0}};
+            auto jUnk = judgePracticeTry(rec, "g1f3");
+            if (jUnk.verdict != TryVerdict::Unknown || jUnk.afterFen.empty()) return fail("unstored with worst<=5 not Unknown");
+
+            // judgePracticeReply: loss = bestWinPct - (100 - replyWinPct)
+            AnalysisResult replyGood;
+            PvLine r1; r1.uciMove = "d7d5"; r1.scoreCp = 0; // replyWinPct = 50 -> playedWinPct = 50 -> loss = 3.0 <= 5.0
+            replyGood.lines = {r1};
+            if (judgePracticeReply(rec, "g1f3", replyGood).verdict != TryVerdict::Right) {
+                return fail("judgePracticeReply good move not Right");
+            }
+            AnalysisResult replyBad;
+            PvLine r2; r2.uciMove = "d7d5"; r2.scoreCp = 250; // replyWinPct ~ 71.5 -> played ~ 28.5 -> loss ~ 24.5 > 5.0
+            replyBad.lines = {r2};
+            if (judgePracticeReply(rec, "g1f3", replyBad).verdict != TryVerdict::Wrong) {
+                return fail("judgePracticeReply bad move not Wrong");
+            }
+
+            // Checkmate is always right, even if not in stored lines and worst stored > 5.0
+            MistakeRecord mateRec;
+            mateRec.beforeFen = "r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4";
+            mateRec.playedUci = "h5e2";
+            mateRec.bestWinPct = 100.0;
+            mateRec.lines = {{"c4f7", 0.0}, {"h5e2", 45.0}}; // h5f7 intentionally omitted
+            auto jMate = judgePracticeTry(mateRec, "h5f7");
+            if (jMate.verdict != TryVerdict::Right || !jMate.isBest) return fail("checkmate not always Right");
+        }
+
+        // 18e. Blackout with negative monitor coordinates, clamping, and BoardDetector immunity
+        {
+            const ScreenRect sr = overlayClientRectToScreen(10.2f, 20.5f, 100.0f, 80.0f, true, -1920, -100);
+            if (!sr.active || sr.x != -1910 || sr.y != -80 || sr.w != 101 || sr.h != 81) {
+                return fail("overlayClientRectToScreen negative-origin conversion failed");
+            }
+
+            FrameBGRA f;
+            f.width = 200;
+            f.height = 120;
+            f.originX = -1920;
+            f.originY = -40;
+            f.data.assign(static_cast<size_t>(f.width) * f.height * 4, 180);
+            blackoutScreenRect(f, sr); // Maps to x in [10, 111), y in [-40, 41) -> clamped to y in [0, 41)
+
+            auto isBlack = [&](int x, int y) {
+                const size_t idx = (static_cast<size_t>(y) * f.width + x) * 4;
+                return f.data[idx] == 0 && f.data[idx + 1] == 0 && f.data[idx + 2] == 0;
+            };
+            if (!isBlack(10, 0) || !isBlack(110, 40) || isBlack(9, 0) || isBlack(111, 40) || isBlack(50, 41)) {
+                return fail("blackout clamping boundaries wrong");
+            }
+
+            // Completely off-frame rect must not alter pixels or crash
+            FrameBGRA fBefore = f;
+            blackoutScreenRect(f, ScreenRect{-5000, -5000, 300, 300, true});
+            blackoutScreenRect(f, ScreenRect{5000, 5000, 300, 300, true});
+            if (f.data != fBefore.data) return fail("off-frame blackout altered frame");
+
+            // A board inside the masked panel rectangle must not be detected by BoardDetector
+            FrameBGRA menuBoardFrame;
+            BoardState st = BoardState::startingPosition();
+            drawSyntheticBoard(menuBoardFrame, 1280, 720, 340, 88, 68, st.board);
+            BoardDetector det;
+            if (!det.detect(menuBoardFrame).valid) return fail("unmasked synthetic board not detected");
+            blackoutScreenRect(menuBoardFrame, ScreenRect{320, 60, 600, 600, true});
+            if (det.detect(menuBoardFrame).valid) return fail("blacked-out panel board was still detected");
+        }
+
+        std::cout << "[PASS] MistakePractice: recording, MistakeBook, spaced repetition, judging, blackout\n";
+    }
+
     std::cout << "=== ALL SELF-TESTS PASSED ===\n";
     return 0;
 }
@@ -1498,6 +1945,7 @@ int main(int argc, char** argv) {
     }
 
     ConfigManager configMgr(findConfigsDir());
+    MistakeBook mistakeBook((fs::path(findConfigsDir()) / "hata_tekrari.txt").string());
     OverlayConfig cfg;
     configMgr.loadLastConfig(cfg);
     configureStockfishForOverlay(stockfish, cfg);
@@ -1546,6 +1994,9 @@ int main(int argc, char** argv) {
     std::mutex stateMutex;
     OverlayConfig sharedCfg = cfg;
     OverlayStatus sharedStatus;
+    ScreenRect sharedPanelScreenRect{};
+    PracticeEvalRequest sharedPracticeReq{};
+    PracticeEvalResult sharedPracticeRes{};
     sharedStatus.stockfishRunning = stockfish.isRunning();
     sharedStatus.captureBackend = capture.backendName();
     sharedStatus.lastEventMsg = "Tahta araniyor...";
@@ -1603,6 +2054,9 @@ int main(int argc, char** argv) {
         auto lastTick = std::chrono::steady_clock::now();
         float smoothHz = 0.0f;
         LiveReview review;
+        uint64_t lastServedPracticeReqId = 0;
+        uint64_t practiceSeenId = 0;
+        auto practiceSince = loopClock::now();
         std::deque<std::string> ahead;   // Positions worth searching while the engine is idle
         uint64_t plannedFor = 0;
         AnalysisResult live;             // Engine result for the position on the board
@@ -1759,8 +2213,22 @@ int main(int argc, char** argv) {
                 if (localCfg.autoDetectBoard && !lockedRect.valid) {
                     if (loopStart - lastDetectTry >= std::chrono::milliseconds(350)) {
                         lastDetectTry = loopStart;
-                        BoardRect found = detector.detect(frame);
+                        ScreenRect panelMask;
+                        {
+                            std::lock_guard<std::mutex> lock(stateMutex);
+                            panelMask = sharedPanelScreenRect;
+                        }
+                        BoardRect found;
+                        if (panelMask.active) {
+                            FrameBGRA masked = frame;
+                            blackoutScreenRect(masked, panelMask);
+                            found = detector.detect(masked);
+                        } else {
+                            found = detector.detect(frame);
+                        }
                         if (found.valid) {
+                            found.x += frame.originX;
+                            found.y += frame.originY;
                             lockedRect = found;
                             boardVisible = true;
                             missingBoardTicks = 0;
@@ -2135,6 +2603,22 @@ int main(int argc, char** argv) {
                 }
             }
 
+            PracticeEvalRequest practiceReq;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex);
+                practiceReq = sharedPracticeReq;
+            }
+            if (practiceReq.id != practiceSeenId) {
+                practiceSeenId = practiceReq.id;
+                practiceSince = loopStart;
+            } else if (loopStart - practiceSince > std::chrono::seconds(5)) {
+                lastServedPracticeReqId = practiceReq.id; // The menu gave up too; the live game gets the engine back
+            }
+            const bool hasPendingPractice = (practiceReq.id != 0 &&
+                                             practiceReq.id != lastServedPracticeReqId &&
+                                             !practiceReq.fen.empty());
+
+            bool liveNeedsEngine = false;
             if (hasBoardState && boardVisible && lastValidation.valid) {
                 const std::string fen = boardState.toFen();
                 if (!stockfish.covers(fen)) {
@@ -2158,6 +2642,7 @@ int main(int argc, char** argv) {
                     live = stockfish.getResult();
                 }
                 if (live.fen != fen || !live.complete) {
+                    liveNeedsEngine = true;
                     ahead.clear();
                     threatUci.clear();
                 } else {
@@ -2181,13 +2666,37 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
-                    if (!ahead.empty() && stockfish.analyzeBackground(ahead.front(), searchTimeMs(localCfg))) ahead.pop_front();
+                    if (!hasPendingPractice && !ahead.empty() && stockfish.analyzeBackground(ahead.front(), searchTimeMs(localCfg))) {
+                        ahead.pop_front();
+                    }
                     AnalysisResult theirs;
                     threatUci = (!passed.empty() && lookup(passed, theirs)) ? seriousThreat(live, theirs) : std::string();
                 }
-                review.update(lookup);
+                char userSide = mySideOf(localCfg);
+                if (userSide == 0) userSide = localCfg.flipped ? 'b' : 'w';
+                review.update(lookup, userSide);
+                auto newMistakes = review.takeMistakes();
+                if (!newMistakes.empty()) {
+                    const int64_t nowTs = static_cast<int64_t>(std::time(nullptr));
+                    for (const auto& m : newMistakes) {
+                        mistakeBook.addMistake(m, nowTs);
+                    }
+                }
             } else {
                 threatUci.clear();
+            }
+
+            if (hasPendingPractice) {
+                AnalysisResult pRes;
+                if (stockfish.cachedResult(practiceReq.fen, pRes) && !pRes.lines.empty()) {
+                    lastServedPracticeReqId = practiceReq.id;
+                    std::lock_guard<std::mutex> lock(stateMutex);
+                    if (sharedPracticeReq.id == practiceReq.id) {
+                        sharedPracticeRes = {practiceReq.id, true, std::move(pRes)};
+                    }
+                } else if (!liveNeedsEngine) {
+                    stockfish.analyzeBackground(practiceReq.fen, 250);
+                }
             }
 
             {
@@ -2332,9 +2841,11 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lock(stateMutex);
             frameCfg = sharedCfg;
             frameStatus = sharedStatus;
+            frameStatus.practiceEvalResult = sharedPracticeRes;
             frameStatus.gameReview = std::move(gameReview);
             frameStatus.playerAnalysis = std::move(playerAnalysis);
         }
+        frameStatus.dueMistakes = mistakeBook.dueCount(static_cast<int64_t>(std::time(nullptr)));
         const bool flippedBefore = frameCfg.flipped;
         const bool autoFlipBefore = frameCfg.autoFlip;
         {
@@ -2422,7 +2933,16 @@ int main(int argc, char** argv) {
 
         OverlayActions actions;
         InteractiveRect panelRect{};
-        hud.render(frameCfg, frameStatus, actions, panelRect, overlay.dpiScale(), overlay.pieceTextures());
+        hud.render(frameCfg, frameStatus, actions, panelRect, overlay.dpiScale(), overlay.pieceTextures(), &mistakeBook);
+
+        POINT overlayOrigin{0, 0};
+        if (overlay.hwnd()) {
+            ClientToScreen(overlay.hwnd(), &overlayOrigin);
+        }
+        const ScreenRect panelScreenRect = overlayClientRectToScreen(
+            panelRect.x, panelRect.y, panelRect.w, panelRect.h, panelRect.active,
+            overlayOrigin.x, overlayOrigin.y
+        );
 
         if (actions.advanceHintRequested) {
             hintLadder.advance(frameStatus.hint.ready);
@@ -2444,6 +2964,11 @@ int main(int argc, char** argv) {
             else manualAnalyzeRequested = true;
             if (frameCfg.autoFlip == autoFlipBefore) frameCfg.autoFlip = sharedCfg.autoFlip;
             sharedCfg = frameCfg;
+            sharedPanelScreenRect = panelScreenRect;
+            if (actions.practiceEvalRequested) {
+                sharedPracticeReq = actions.practiceEvalReq;
+                sharedPracticeRes = PracticeEvalResult{};
+            }
             if (actions.manualRectCommitted) {
                 pendingManualRect = actions.manualRect;
                 manualRectCommitted = true;

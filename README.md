@@ -134,6 +134,7 @@ Because studying your games shouldn't require paying for a monthly review counte
 - **Bot Match Mode (`Bot Maçı`):** Chess.com's unauthenticated public API returns `404`/`401` on `/game/computer/...` links, so instead of hitting a dead end, `ChessOverlay-CPP` gives you **two ways** to review bot games:
   1. **Automatic Live Bot Match Recorder:** While the board is locked during a bot match, every ply you play is recorded in memory (`liveRecordedPlies`). Hit one button when the game ends to run full Stockfish review.
   2. **One-Click Clipboard PGN:** Click *Share → Copy PGN* on Chess.com, then click *Analyze Clipboard*.
+- **Mistake Practice (`Hatalarım`):** Mistakes and blunders you make during live games are automatically collected into `configs/hata_tekrari.txt` (up to 200 positions) and scheduled with spaced repetition. Solve them on an interactive practice board under *Analiz → Hatalarım* with click/drag moves, hints, and on-demand Stockfish checks for alternative replies.
 - **Career & Consistency Analyzer (`PlayerAnalyzer`):** Queries your last `10 / 20 / 50 / 100 / Full Career` games on Chess.com, downloads your profile avatar, summarizes opening repertoire, average accuracy, #1 engine match rate, error rate, and statistical consistency variance. *(Explicitly labeled as a statistical estimate — never an official Chess.com verdict.)*
 
 ---

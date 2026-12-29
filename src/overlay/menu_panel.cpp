@@ -4,9 +4,11 @@
 #include "overlay/ui_kit.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 
 using namespace hud;
 using ui::px;
@@ -118,12 +120,22 @@ void wdlBar(ImDrawList* dl, ImVec2 p, float w, float white, float draw) {
 // ================================================================ frame
 
 void HudRenderer::drawControlPanel(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions,
-                                   InteractiveRect& outPanelRect, float dt, const std::array<void*, 12>& pieceTextures) {
+                                   InteractiveRect& outPanelRect, float dt, const std::array<void*, 12>& pieceTextures,
+                                   MistakeBook* mistakeBook) {
     const ImVec2 disp = ImGui::GetIO().DisplaySize;
     const float margin = px(12.0f);
     ImVec2 size = compact_
         ? ImVec2(px(kCompactW), std::min(compactHeight_, disp.y - margin * 2.0f))
         : ImVec2(std::min(px(kPanelW), disp.x - margin * 2.0f), std::min(px(kPanelH), disp.y - margin * 2.0f));
+
+    const bool onPracticeTab = (!compact_ && page_ == kReview && reviewSourceMode_ == 4);
+    if (!onPracticeTab && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+        practice_.dragActive = false;
+        practice_.dragMoved = false;
+    }
+    const bool lockMove = (onPracticeTab &&
+                           (practice_.dragActive || practice_.promoPending || practice_.boardHovered));
+    practice_.boardHovered = false;
 
     ImGui::SetNextWindowPos(ImVec2(px(24.0f), px(24.0f)), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(size, ImGuiCond_Always);
@@ -131,6 +143,7 @@ void HudRenderer::drawControlPanel(OverlayConfig& cfg, const OverlayStatus& stat
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
     ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse |
                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse;
+    if (lockMove) flags |= ImGuiWindowFlags_NoMove;
     bool open = ImGui::Begin("ChessOverlay##menu", nullptr, flags);
     ImGui::PopStyleVar();
     if (!open) {
@@ -181,7 +194,7 @@ void HudRenderer::drawControlPanel(OverlayConfig& cfg, const OverlayStatus& stat
             case kLive:     drawLivePage(cfg, status, actions, pieceTextures); break;
             case kCoach:    drawCoachPage(cfg, status, actions); break;
             case kEngine:   drawEnginePage(cfg, status, actions); break;
-            case kReview:   drawReviewPage(status, actions, dt, pieceTextures); break;
+            case kReview:   drawReviewPage(status, actions, dt, pieceTextures, mistakeBook); break;
             case kView:     drawViewPage(cfg, actions); break;
             case kVision:   drawVisionPage(cfg, status, pieceTextures); break;
             case kFun:
@@ -559,6 +572,13 @@ void HudRenderer::drawLivePage(OverlayConfig& cfg, const OverlayStatus& status, 
     } else if (!status.lastEventMsg.empty()) {
         ui::gap(10.0f);
         ui::hint(status.lastEventMsg.c_str());
+    }
+
+    if (status.dueMistakes > 0) {
+        ui::gap(8.0f);
+        char mbuf[64];
+        std::snprintf(mbuf, sizeof(mbuf), "%d hata tekrar bekliyor", status.dueMistakes);
+        ui::hint(mbuf);
     }
 
     if (!cfg.coachMode && !status.displayLines.empty() && status.analysis.fen == status.currentFen) {
@@ -964,7 +984,8 @@ void HudRenderer::drawProfilesPage(const OverlayConfig& cfg, const OverlayStatus
 
 // ================================================================ Analiz
 
-void HudRenderer::drawReviewPage(const OverlayStatus& status, OverlayActions& actions, float dt, const std::array<void*, 12>& pieceTextures) {
+void HudRenderer::drawReviewPage(const OverlayStatus& status, OverlayActions& actions, float dt,
+                                 const std::array<void*, 12>& pieceTextures, MistakeBook* mistakeBook) {
     const GameReviewResult& rev = status.gameReview;
     if (rev.totalPlies > 0 && rev.totalPlies != lastTotalPliesSeen_) {
         lastTotalPliesSeen_ = rev.totalPlies;
@@ -974,10 +995,15 @@ void HudRenderer::drawReviewPage(const OverlayStatus& status, OverlayActions& ac
         activeClassFilter_ = -1;
     }
 
-    static const char* const kModes[4] = {"Maç linki", "Son maçlar", "Bot maçı", "Oyuncu"};
-    ui::segmented("review_mode", kModes, 4, &reviewSourceMode_);
+    static const char* const kModes[5] = {"Maç linki", "Son maçlar", "Bot maçı", "Oyuncu", "Hatalarım"};
+    ui::segmented("review_mode", kModes, 5, &reviewSourceMode_);
     ui::gap(14.0f);
     float w = contentW();
+
+    if (reviewSourceMode_ == 4) {
+        drawMistakesPage(status, actions, dt, pieceTextures, mistakeBook);
+        return;
+    }
 
     if (reviewSourceMode_ == 0) {
         bool go = ui::input("##url_in", "https://www.chess.com/game/live/...", urlBuf_, sizeof(urlBuf_), w - 118.0f);
@@ -1592,5 +1618,687 @@ void HudRenderer::drawReviewBoard(const GameReviewResult& review, int plyIndex, 
     if (hoverText && ImGui::IsItemHovered()) {
         ImGui::SetTooltip("%s", hoverText);
     }
+}
+
+// ================================================================ Hatalarım
+
+namespace {
+
+std::string formatNextDueText(int64_t nextDueAt, int64_t now) {
+    if (nextDueAt <= 0) {
+        return "Kayıtlı tüm hatalarını öğrendin.";
+    }
+    const int64_t diff = std::max<int64_t>(0, nextDueAt - now);
+    char buf[96];
+    if (diff < 3600) {
+        const int mins = std::max(1, static_cast<int>((diff + 59) / 60));
+        std::snprintf(buf, sizeof(buf), "Sonraki tekrar yaklaşık %d dakika sonra.", mins);
+    } else if (diff < 86400) {
+        const int hours = std::max(1, static_cast<int>((diff + 1800) / 3600));
+        std::snprintf(buf, sizeof(buf), "Sonraki tekrar yaklaşık %d saat sonra.", hours);
+    } else {
+        const int days = std::max(1, static_cast<int>((diff + 43200) / 86400));
+        std::snprintf(buf, sizeof(buf), "Sonraki tekrar %d gün sonra.", days);
+    }
+    return buf;
+}
+
+void drawLabeledMoveRow(const char* label, const std::string& uci, ImU32 moveCol) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 q = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x;
+    ui::drawText(dl, ui::fontText(), 14.5f, q, ui::kMuted, label);
+    float lx = ui::measure(ui::fontText(), 14.5f, label).x + px(10.0f);
+    ui::drawMove(dl, 15.5f, ImVec2(q.x + lx, q.y - px(1.0f)), moveCol, uci);
+    ImGui::Dummy(ImVec2(w, px(22.0f)));
+}
+
+} // namespace
+
+void HudRenderer::loadPracticeRecord(const MistakeRecord& rec, bool extraMode) {
+    practice_.hasRecord = true;
+    practice_.record = rec;
+    BoardState::fromFen(rec.beforeFen, practice_.beforeState);
+    practice_.displayState = practice_.beforeState;
+    practice_.phase = PracticePhase::Solving;
+    practice_.extraMode = extraMode;
+    practice_.usedHint = false;
+    practice_.hintText.clear();
+    practice_.hadWrongTry = false;
+    practice_.confirmDelete = false;
+    practice_.feedback.clear();
+    practice_.feedbackCol = 0;
+    practice_.solvedWasBest = false;
+
+    practice_.hlFromR = practice_.hlFromC = practice_.hlToR = practice_.hlToC = -1;
+    practice_.hlGreen = false;
+    practice_.hlRed = false;
+    practice_.slideBackActive = false;
+    practice_.slideAnim = 1.0f;
+    practice_.selR = practice_.selC = -1;
+    practice_.clickedSameSelected = false;
+    practice_.dragActive = false;
+    practice_.dragMoved = false;
+    practice_.promoPending = false;
+    practice_.pendingEvalId = 0;
+    practice_.pendingEvalUci.clear();
+    practice_.pendingEvalElapsed = 0.0f;
+}
+
+void HudRenderer::applyPracticeJudgment(const TryJudgment& j, const std::string& uci,
+                                        int fr, int fc, int tr, int tc,
+                                        MistakeBook* mistakeBook, int64_t now) {
+    if (j.verdict == TryVerdict::Right) {
+        practice_.phase = PracticePhase::Solved;
+        BoardState after;
+        if (practice_.beforeState.afterMove(uci, after)) {
+            practice_.displayState = after;
+        }
+        practice_.hlFromR = fr;
+        practice_.hlFromC = fc;
+        practice_.hlToR = tr;
+        practice_.hlToC = tc;
+        practice_.hlGreen = true;
+        practice_.hlRed = false;
+        practice_.slideBackActive = false;
+        practice_.solvedWasBest = j.isBest;
+        practice_.feedback = j.isBest ? "Doğru!" : "Doğru! Bu hamle de iyi.";
+        practice_.feedbackCol = ui::kGood;
+        if (mistakeBook && !practice_.extraMode && !practice_.hadWrongTry) {
+            mistakeBook->recordSuccess(practice_.record.key, now, practice_.usedHint);
+        }
+    } else if (j.verdict == TryVerdict::Wrong) {
+        practice_.phase = PracticePhase::Solving;
+        practice_.displayState = practice_.beforeState;
+        practice_.hlFromR = fr;
+        practice_.hlFromC = fc;
+        practice_.hlToR = tr;
+        practice_.hlToC = tc;
+        practice_.hlRed = true;
+        practice_.hlGreen = false;
+        practice_.slideBackActive = true;
+        practice_.slideFromR = tr;
+        practice_.slideFromC = tc;
+        practice_.slideToR = fr;
+        practice_.slideToC = fc;
+        practice_.slidePiece = practice_.beforeState.board[fr][fc];
+        practice_.slideAnim = 0.0f;
+        practice_.feedback = "Bu olmadı, tekrar dene.";
+        practice_.feedbackCol = ui::kBad;
+        if (!practice_.hadWrongTry) {
+            practice_.hadWrongTry = true;
+            if (mistakeBook && !practice_.extraMode) {
+                mistakeBook->recordFailure(practice_.record.key, now);
+            }
+        }
+    }
+}
+
+void HudRenderer::submitPracticeTry(const std::string& uci, int fr, int fc, int tr, int tc,
+                                    OverlayActions& actions, MistakeBook* mistakeBook, int64_t now) {
+    practice_.confirmDelete = false;
+    const TryJudgment j = judgePracticeTry(practice_.record, uci);
+    if (j.verdict == TryVerdict::Illegal) {
+        return;
+    }
+    if (j.verdict == TryVerdict::Right || j.verdict == TryVerdict::Wrong) {
+        applyPracticeJudgment(j, uci, fr, fc, tr, tc, mistakeBook, now);
+        return;
+    }
+
+    // Unknown: ask the vision thread / Stockfish to evaluate the reply position.
+    BoardState after;
+    if (practice_.beforeState.afterMove(uci, after)) {
+        practice_.displayState = after;
+    }
+    practice_.phase = PracticePhase::Evaluating;
+    practice_.hlGreen = false;
+    practice_.hlRed = false;
+    practice_.slideBackActive = false;
+    practice_.feedback.clear();
+    practice_.pendingEvalId = practice_.nextEvalId++;
+    practice_.pendingEvalUci = uci;
+    practice_.pendingFromR = fr;
+    practice_.pendingFromC = fc;
+    practice_.pendingToR = tr;
+    practice_.pendingToC = tc;
+    practice_.pendingEvalElapsed = 0.0f;
+    actions.practiceEvalRequested = true;
+    actions.practiceEvalReq = {practice_.pendingEvalId, j.afterFen};
+}
+
+void HudRenderer::drawPracticeBoard(float boardPx, float dt, const std::array<void*, 12>& pieceTextures,
+                                    OverlayActions& actions, MistakeBook* mistakeBook, int64_t now) {
+    if (practice_.slideBackActive) {
+        practice_.slideAnim = std::min(1.0f, practice_.slideAnim + dt * 3.8f);
+        if (practice_.slideAnim >= 1.0f) {
+            practice_.slideBackActive = false;
+        }
+    }
+
+    const bool flipped = (practice_.beforeState.sideToMove == 'b');
+    const float sq = boardPx / 8.0f;
+    const ImVec2 p0 = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const ImVec2 mouse = ImGui::GetIO().MousePos;
+
+    auto sqToScreen = [&](int r, int c) -> ImVec2 {
+        const int sr = flipped ? (7 - r) : r;
+        const int sc = flipped ? (7 - c) : c;
+        return ImVec2(p0.x + sc * sq, p0.y + sr * sq);
+    };
+
+    auto screenToBoardRC = [&](ImVec2 m, int& outR, int& outC) -> bool {
+        if (m.x < p0.x || m.x >= p0.x + boardPx || m.y < p0.y || m.y >= p0.y + boardPx) return false;
+        const int sc = std::clamp(static_cast<int>((m.x - p0.x) / sq), 0, 7);
+        const int sr = std::clamp(static_cast<int>((m.y - p0.y) / sq), 0, 7);
+        outR = flipped ? (7 - sr) : sr;
+        outC = flipped ? (7 - sc) : sc;
+        return true;
+    };
+
+    auto isOwnPiece = [&](char p) -> bool {
+        if (practice_.beforeState.sideToMove == 'w') return p >= 'A' && p <= 'Z';
+        return p >= 'a' && p <= 'z';
+    };
+
+    auto attemptMove = [&](int fr, int fc, int tr, int tc) {
+        if (fr == tr && fc == tc) return;
+        const char moved = practice_.beforeState.board[fr][fc];
+        if (!isOwnPiece(moved)) return;
+        const auto legal = legalTargetsFrom(practice_.beforeState, fr, fc);
+        if (std::find(legal.begin(), legal.end(), std::make_pair(tr, tc)) == legal.end()) return;
+
+        const std::string baseUci = {
+            static_cast<char>('a' + fc), static_cast<char>('8' - fr),
+            static_cast<char>('a' + tc), static_cast<char>('8' - tr)
+        };
+        const bool isPawn = (moved == 'P' || moved == 'p');
+        const bool promoRank = (practice_.beforeState.sideToMove == 'w') ? (tr == 0) : (tr == 7);
+        if (isPawn && promoRank) {
+            BoardState tmp;
+            if (practice_.beforeState.afterMove(baseUci + "q", tmp)) {
+                practice_.promoPending = true;
+                practice_.promoFromR = fr;
+                practice_.promoFromC = fc;
+                practice_.promoToR = tr;
+                practice_.promoToC = tc;
+            }
+            return;
+        }
+        submitPracticeTry(baseUci, fr, fc, tr, tc, actions, mistakeBook, now);
+    };
+
+    // Draw squares & highlights
+    for (int sr = 0; sr < 8; ++sr) {
+        for (int sc = 0; sc < 8; ++sc) {
+            const int r = flipped ? (7 - sr) : sr;
+            const int c = flipped ? (7 - sc) : sc;
+            const bool light = ((sr + sc) % 2) == 0;
+            ImU32 sqCol = light ? IM_COL32(236, 236, 208, 255) : IM_COL32(115, 149, 82, 255);
+
+            if (practice_.phase == PracticePhase::Solving && r == practice_.selR && c == practice_.selC) {
+                sqCol = light ? IM_COL32(246, 246, 118, 255) : IM_COL32(186, 202, 68, 255);
+            }
+
+            const ImVec2 a(p0.x + sc * sq, p0.y + sr * sq);
+            const ImVec2 b(a.x + sq, a.y + sq);
+            dl->AddRectFilled(a, b, sqCol);
+
+            if (practice_.hlGreen) {
+                if (r == practice_.hlToR && c == practice_.hlToC) {
+                    dl->AddRectFilled(a, b, IM_COL32(86, 205, 137, 155));
+                } else if (r == practice_.hlFromR && c == practice_.hlFromC) {
+                    dl->AddRectFilled(a, b, IM_COL32(86, 205, 137, 80));
+                }
+            } else if (practice_.hlRed && r == practice_.hlToR && c == practice_.hlToC) {
+                dl->AddRectFilled(a, b, IM_COL32(244, 125, 110, 175));
+            }
+
+            const ImU32 coord = light ? IM_COL32(94, 124, 64, 255) : IM_COL32(236, 236, 208, 255);
+            char t[2] = {0, 0};
+            if (sc == 0) {
+                t[0] = static_cast<char>('8' - r);
+                ui::drawText(dl, ui::fontSemi(), 11.0f, ImVec2(a.x + px(3.0f), a.y + px(1.0f)), coord, t);
+            }
+            if (sr == 7) {
+                t[0] = static_cast<char>('a' + c);
+                ui::drawText(dl, ui::fontSemi(), 11.0f, ImVec2(a.x + sq - px(9.0f), a.y + sq - px(15.0f)), coord, t);
+            }
+        }
+    }
+
+    // Legal target dots for the selected square
+    if (practice_.phase == PracticePhase::Solving && !practice_.promoPending &&
+        practice_.selR >= 0 && practice_.selC >= 0) {
+        const auto targets = legalTargetsFrom(practice_.beforeState, practice_.selR, practice_.selC);
+        for (const auto& [tr, tc] : targets) {
+            const ImVec2 tl = sqToScreen(tr, tc);
+            const ImVec2 center(tl.x + sq * 0.5f, tl.y + sq * 0.5f);
+            if (isPiece(practice_.beforeState.board[tr][tc])) {
+                dl->AddCircle(center, sq * 0.43f, IM_COL32(20, 31, 26, 95), 28, std::max(2.0f, sq * 0.085f));
+            } else {
+                dl->AddCircleFilled(center, sq * 0.16f, IM_COL32(20, 31, 26, 95), 20);
+            }
+        }
+    }
+
+    // Static pieces
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            if (practice_.dragActive && practice_.dragMoved &&
+                r == practice_.dragFromR && c == practice_.dragFromC) {
+                continue;
+            }
+            if (practice_.slideBackActive && practice_.slideAnim < 1.0f &&
+                r == practice_.slideToR && c == practice_.slideToC) {
+                continue;
+            }
+            const char piece = practice_.displayState.board[r][c];
+            if (isPiece(piece)) {
+                drawPieceSprite(dl, sqToScreen(r, c), sq, piece, pieceTextures);
+            }
+        }
+    }
+
+    // Slide-back animation after a wrong try or timeout
+    if (practice_.slideBackActive && practice_.slideAnim < 1.0f && isPiece(practice_.slidePiece)) {
+        const float ease = 1.0f - std::pow(1.0f - practice_.slideAnim, 3.0f);
+        const ImVec2 aFrom = sqToScreen(practice_.slideFromR, practice_.slideFromC);
+        const ImVec2 aTo = sqToScreen(practice_.slideToR, practice_.slideToC);
+        const ImVec2 curPos(aFrom.x + (aTo.x - aFrom.x) * ease, aFrom.y + (aTo.y - aFrom.y) * ease);
+        drawPieceSprite(dl, curPos, sq, practice_.slidePiece, pieceTextures);
+    }
+
+    // Best-move arrow when answer is shown
+    if (practice_.phase == PracticePhase::AnswerShown && !practice_.record.lines.empty()) {
+        const std::string& bestUci = practice_.record.lines.front().uci;
+        int bfr = 0, bfc = 0, btr = 0, btc = 0;
+        if (bestUci.size() >= 4 &&
+            uciToBoardRC(bestUci.substr(0, 2), bfr, bfc) &&
+            uciToBoardRC(bestUci.substr(2, 2), btr, btc)) {
+            ImVec2 fPt = sqToScreen(bfr, bfc);
+            ImVec2 tPt = sqToScreen(btr, btc);
+            fPt.x += sq * 0.5f; fPt.y += sq * 0.5f;
+            tPt.x += sq * 0.5f; tPt.y += sq * 0.5f;
+            const char promoChar = (bestUci.size() >= 5) ? bestUci[4] : 0;
+            drawArrow(dl, fPt, tPt, IM_COL32(34, 211, 102, 220), sq * 0.14f, sq * 0.30f, promoChar, 0);
+        }
+    }
+
+    // Dragged piece floating under cursor
+    if (practice_.dragActive && practice_.dragMoved &&
+        practice_.dragFromR >= 0 && practice_.dragFromC >= 0) {
+        const char dp = practice_.beforeState.board[practice_.dragFromR][practice_.dragFromC];
+        if (isPiece(dp)) {
+            drawPieceSprite(dl, ImVec2(mouse.x - sq * 0.5f, mouse.y - sq * 0.5f), sq, dp, pieceTextures);
+        }
+    }
+
+    dl->AddRect(p0, ImVec2(p0.x + boardPx, p0.y + boardPx), IM_COL32(255, 255, 255, 95), 2.0f);
+
+    // Input handling: promotion chooser OR normal board click-click & drag
+    if (practice_.promoPending) {
+        dl->AddRectFilled(p0, ImVec2(p0.x + boardPx, p0.y + boardPx), IM_COL32(10, 18, 14, 120));
+
+        const float cell = sq * 1.12f;
+        const float pad = px(6.0f);
+        const float stripW = cell * 4.0f + pad * 2.0f;
+        const float stripH = cell + pad * 2.0f;
+        const ImVec2 targetPos = sqToScreen(practice_.promoToR, practice_.promoToC);
+        const float sx = std::clamp(targetPos.x + sq * 0.5f - stripW * 0.5f,
+                                    p0.x + px(4.0f), p0.x + boardPx - stripW - px(4.0f));
+        const float sy = std::clamp(targetPos.y + sq * 0.15f,
+                                    p0.y + px(4.0f), p0.y + boardPx - stripH - px(4.0f));
+
+        dl->AddRectFilled(ImVec2(sx, sy), ImVec2(sx + stripW, sy + stripH), ui::col(ui::kCard), px(10.0f));
+        dl->AddRect(ImVec2(sx, sy), ImVec2(sx + stripW, sy + stripH), ui::col(ui::kIvory), px(10.0f), 0, px(1.5f));
+
+        static constexpr char kPromoChars[4] = {'q', 'r', 'b', 'n'};
+        static constexpr const char* kPromoTips[4] = {"Vezir", "Kale", "Fil", "At"};
+        const bool white = (practice_.beforeState.sideToMove == 'w');
+        bool anyChoiceHovered = false;
+        char chosenPromo = 0;
+
+        for (int i = 0; i < 4; ++i) {
+            const ImVec2 ca(sx + pad + i * cell, sy + pad);
+            ImGui::SetCursorScreenPos(ca);
+            ImGui::PushID(8000 + i);
+            if (ImGui::InvisibleButton("##promo", ImVec2(cell, cell))) {
+                chosenPromo = kPromoChars[i];
+            }
+            const bool hot = ImGui::IsItemHovered();
+            ImGui::PopID();
+            if (hot) {
+                anyChoiceHovered = true;
+                ImGui::SetTooltip("%s", kPromoTips[i]);
+                dl->AddRectFilled(ca, ImVec2(ca.x + cell, ca.y + cell), ui::col(ui::kControlHot), px(6.0f));
+            }
+            const char pChar = white
+                ? static_cast<char>(std::toupper(static_cast<unsigned char>(kPromoChars[i])))
+                : kPromoChars[i];
+            drawPieceSprite(dl, ca, cell, pChar, pieceTextures);
+        }
+
+        if (chosenPromo != 0) {
+            const std::string uci = {
+                static_cast<char>('a' + practice_.promoFromC), static_cast<char>('8' - practice_.promoFromR),
+                static_cast<char>('a' + practice_.promoToC), static_cast<char>('8' - practice_.promoToR),
+                chosenPromo
+            };
+            const int fr = practice_.promoFromR, fc = practice_.promoFromC;
+            const int tr = practice_.promoToR, tc = practice_.promoToC;
+            practice_.promoPending = false;
+            submitPracticeTry(uci, fr, fc, tr, tc, actions, mistakeBook, now);
+        } else if (ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+                   ImGui::IsKeyPressed(ImGuiKey_Escape) ||
+                   (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && !anyChoiceHovered)) {
+            practice_.promoPending = false;
+        }
+
+        ImGui::SetCursorScreenPos(p0);
+        ImGui::Dummy(ImVec2(boardPx, boardPx));
+        practice_.boardHovered = true;
+        return;
+    }
+
+    ImGui::SetCursorScreenPos(p0);
+    ImGui::InvisibleButton("##practice_board", ImVec2(boardPx, boardPx));
+    practice_.boardHovered = ImGui::IsItemHovered();
+
+    if (practice_.phase == PracticePhase::Solving) {
+        if (ImGui::IsItemActivated()) {
+            practice_.slideBackActive = false;
+            practice_.slideAnim = 1.0f;
+            practice_.hlRed = false;
+            practice_.confirmDelete = false;
+            int r = -1, c = -1;
+            if (screenToBoardRC(mouse, r, c)) {
+                if (isOwnPiece(practice_.beforeState.board[r][c])) {
+                    practice_.dragActive = true;
+                    practice_.dragMoved = false;
+                    practice_.dragFromR = r;
+                    practice_.dragFromC = c;
+                    practice_.dragStartPos = mouse;
+                    practice_.clickedSameSelected = (practice_.selR == r && practice_.selC == c);
+                    practice_.selR = r;
+                    practice_.selC = c;
+                } else if (practice_.selR >= 0 && practice_.selC >= 0) {
+                    const int sfr = practice_.selR;
+                    const int sfc = practice_.selC;
+                    practice_.selR = -1;
+                    practice_.selC = -1;
+                    attemptMove(sfr, sfc, r, c);
+                }
+            }
+        }
+
+        if (practice_.dragActive) {
+            if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+                const float dx = mouse.x - practice_.dragStartPos.x;
+                const float dy = mouse.y - practice_.dragStartPos.y;
+                if (dx * dx + dy * dy > px(4.0f) * px(4.0f)) {
+                    practice_.dragMoved = true;
+                }
+            } else {
+                practice_.dragActive = false;
+                if (practice_.dragMoved) {
+                    practice_.dragMoved = false;
+                    int tr = -1, tc = -1;
+                    if (screenToBoardRC(mouse, tr, tc)) {
+                        if (tr != practice_.dragFromR || tc != practice_.dragFromC) {
+                            practice_.selR = -1;
+                            practice_.selC = -1;
+                            attemptMove(practice_.dragFromR, practice_.dragFromC, tr, tc);
+                        }
+                    } else {
+                        practice_.selR = -1;
+                        practice_.selC = -1;
+                    }
+                } else if (practice_.clickedSameSelected) {
+                    practice_.selR = -1;
+                    practice_.selC = -1;
+                }
+            }
+        }
+    }
+}
+
+void HudRenderer::drawMistakesPage(const OverlayStatus& status, OverlayActions& actions, float dt,
+                                   const std::array<void*, 12>& pieceTextures, MistakeBook* mistakeBook) {
+    if (!mistakeBook) {
+        ui::beginCard("##mistakes_empty");
+        ui::hint("Maçlarda yaptığın hatalar kendiliğinden burada toplanır.");
+        ui::endCard();
+        return;
+    }
+
+    const int64_t now = static_cast<int64_t>(std::time(nullptr));
+    const int total = mistakeBook->totalCount();
+    const int due = mistakeBook->dueCount(now);
+    const int learned = mistakeBook->learnedCount();
+
+    if (total == 0 && !practice_.hasRecord) {
+        ui::beginCard("##mistakes_empty");
+        ui::hint("Maçlarda yaptığın hatalar kendiliğinden burada toplanır.");
+        ui::endCard();
+        return;
+    }
+
+    // Load a position only when none is currently active so newly recorded mistakes never interrupt solving.
+    if (!practice_.hasRecord) {
+        MistakeRecord rec;
+        if (!practice_.extraMode) {
+            if (mistakeBook->pickDue(now, rec)) {
+                loadPracticeRecord(rec, false);
+            } else {
+                ui::beginCard("##mistakes_done");
+                ui::heading("Bugünlük bitti");
+                ui::gap(6.0f);
+                const std::string nextMsg = formatNextDueText(mistakeBook->nextDueTime(now), now);
+                ui::hint(nextMsg.c_str());
+                ui::gap(10.0f);
+                char cbuf[32];
+                std::snprintf(cbuf, sizeof(cbuf), "%d", due);
+                ui::labelValue("Bekleyen", cbuf);
+                std::snprintf(cbuf, sizeof(cbuf), "%d", learned);
+                ui::labelValue("Öğrenilen", cbuf, learned > 0 ? ui::kGood : ui::kText);
+                ui::gap(14.0f);
+                if (ui::button("Yine de çalış##practice_anyway", ui::Btn::Primary)) {
+                    if (mistakeBook->pickExtraPractice(practice_.lastExtraKey, rec)) {
+                        practice_.lastExtraKey = rec.key;
+                        loadPracticeRecord(rec, true);
+                    }
+                }
+                ui::endCard();
+                return;
+            }
+        } else {
+            if (mistakeBook->pickExtraPractice(practice_.lastExtraKey, rec)) {
+                practice_.lastExtraKey = rec.key;
+                loadPracticeRecord(rec, true);
+            } else {
+                practice_.extraMode = false;
+                return;
+            }
+        }
+    }
+
+    // Poll async engine reply for UNKNOWN tries (ignore any late answer from earlier tries).
+    if (practice_.phase == PracticePhase::Evaluating && practice_.pendingEvalId != 0) {
+        practice_.pendingEvalElapsed += dt;
+        if (status.practiceEvalResult.ready && status.practiceEvalResult.id == practice_.pendingEvalId) {
+            practice_.pendingEvalId = 0;
+            const TryJudgment j = judgePracticeReply(practice_.record, practice_.pendingEvalUci,
+                                                     status.practiceEvalResult.analysis);
+            if (j.verdict == TryVerdict::Right || j.verdict == TryVerdict::Wrong) {
+                applyPracticeJudgment(j, practice_.pendingEvalUci,
+                                      practice_.pendingFromR, practice_.pendingFromC,
+                                      practice_.pendingToR, practice_.pendingToC,
+                                      mistakeBook, now);
+            } else {
+                practice_.phase = PracticePhase::Solving;
+                practice_.displayState = practice_.beforeState;
+                practice_.slideBackActive = true;
+                practice_.slideFromR = practice_.pendingToR;
+                practice_.slideFromC = practice_.pendingToC;
+                practice_.slideToR = practice_.pendingFromR;
+                practice_.slideToC = practice_.pendingFromC;
+                practice_.slidePiece = practice_.beforeState.board[practice_.pendingFromR][practice_.pendingFromC];
+                practice_.slideAnim = 0.0f;
+                practice_.feedback = "Motor bu hamleyi değerlendiremedi, başka bir hamle dene.";
+                practice_.feedbackCol = ui::kBoxwood;
+            }
+        } else if (practice_.pendingEvalElapsed >= 4.0f) {
+            practice_.pendingEvalId = 0;
+            practice_.phase = PracticePhase::Solving;
+            practice_.displayState = practice_.beforeState;
+            practice_.slideBackActive = true;
+            practice_.slideFromR = practice_.pendingToR;
+            practice_.slideFromC = practice_.pendingToC;
+            practice_.slideToR = practice_.pendingFromR;
+            practice_.slideToC = practice_.pendingFromC;
+            practice_.slidePiece = practice_.beforeState.board[practice_.pendingFromR][practice_.pendingFromC];
+            practice_.slideAnim = 0.0f;
+            practice_.feedback = "Motor bu hamleyi değerlendiremedi, başka bir hamle dene.";
+            practice_.feedbackCol = ui::kBoxwood;
+        }
+    }
+
+    auto advanceNext = [&]() {
+        const std::string prevKey = practice_.record.key;
+        practice_.pendingEvalId = 0;
+        practice_.confirmDelete = false;
+        MistakeRecord nextRec;
+        if (practice_.extraMode) {
+            if (mistakeBook->pickDue(now, nextRec)) {
+                loadPracticeRecord(nextRec, false);
+            } else if (mistakeBook->pickExtraPractice(prevKey, nextRec)) {
+                practice_.lastExtraKey = nextRec.key;
+                loadPracticeRecord(nextRec, true);
+            } else {
+                practice_.hasRecord = false;
+                practice_.extraMode = false;
+                practice_.phase = PracticePhase::Idle;
+            }
+        } else {
+            if (mistakeBook->pickDue(now, nextRec, prevKey)) {
+                loadPracticeRecord(nextRec, false);
+            } else {
+                practice_.hasRecord = false;
+                practice_.phase = PracticePhase::Idle;
+            }
+        }
+    };
+
+    const float boardPx = px(352.0f);
+    ImGui::BeginGroup();
+    drawPracticeBoard(boardPx, dt, pieceTextures, actions, mistakeBook, now);
+    ImGui::EndGroup();
+
+    ImGui::SameLine(0.0f, px(16.0f));
+    ImGui::BeginGroup();
+    {
+        ui::beginCard("##practice_info");
+        ui::heading(practice_.beforeState.sideToMove == 'w' ? "Sıra sende: beyaz" : "Sıra sende: siyah");
+        ui::gap(6.0f);
+        char cbuf[32];
+        std::snprintf(cbuf, sizeof(cbuf), "%d", due);
+        ui::labelValue("Bekleyen", cbuf);
+        std::snprintf(cbuf, sizeof(cbuf), "%d", learned);
+        ui::labelValue("Öğrenilen", cbuf, learned > 0 ? ui::kGood : ui::kText);
+        if (practice_.extraMode) {
+            ui::gap(4.0f);
+            ui::hint("Ekstra çalışma · seviye artmaz");
+        }
+        ui::endCard();
+
+        const bool finished = (practice_.phase == PracticePhase::Solved ||
+                               practice_.phase == PracticePhase::AnswerShown);
+        const bool hasHintToShow = (practice_.usedHint && !practice_.hintText.empty() && !finished);
+        const bool hasFeedback = (practice_.phase == PracticePhase::Evaluating) ||
+                                 !practice_.feedback.empty() ||
+                                 practice_.phase == PracticePhase::AnswerShown;
+
+        if (hasHintToShow || hasFeedback) {
+            ui::gap(10.0f);
+            ui::beginCard("##practice_fb");
+            if (hasHintToShow) {
+                ui::note(ui::kBoxwood, practice_.hintText.c_str());
+                if (hasFeedback) ui::gap(6.0f);
+            }
+            if (practice_.phase == PracticePhase::Evaluating) {
+                ui::hint("Hamle değerlendiriliyor...");
+            } else if (!practice_.feedback.empty()) {
+                ui::note(practice_.feedbackCol ? practice_.feedbackCol : ui::kText, practice_.feedback.c_str());
+            }
+
+            if (practice_.phase == PracticePhase::Solved && !practice_.solvedWasBest &&
+                !practice_.record.lines.empty()) {
+                ui::gap(6.0f);
+                drawLabeledMoveRow("En iyi hamle:", practice_.record.lines.front().uci, ui::kIvory);
+            } else if (practice_.phase == PracticePhase::AnswerShown) {
+                if (!practice_.record.lines.empty()) {
+                    drawLabeledMoveRow("En iyi hamle:", practice_.record.lines.front().uci, ui::kGood);
+                }
+                drawLabeledMoveRow("Maçta oynadığın:", practice_.record.playedUci, ui::kBad);
+            }
+            ui::endCard();
+        }
+
+        ui::gap(12.0f);
+        if (!finished && practice_.phase != PracticePhase::Evaluating) {
+            const float w2 = share(2);
+            if (ui::button("İpucu##practice_hint", ui::Btn::Normal, w2)) {
+                practice_.confirmDelete = false;
+                practice_.usedHint = true;
+                if (!practice_.record.lines.empty()) {
+                    practice_.hintText = hintIdea(practice_.beforeState,
+                                                  practice_.record.lines.front().uci,
+                                                  practice_.record.bestIsMate);
+                }
+            }
+            ImGui::SameLine();
+            if (ui::button("Cevabı göster##practice_ans", ui::Btn::Normal, w2)) {
+                practice_.confirmDelete = false;
+                practice_.pendingEvalId = 0;
+                practice_.promoPending = false;
+                practice_.dragActive = false;
+                practice_.dragMoved = false;
+                practice_.selR = -1;
+                practice_.selC = -1;
+                practice_.slideBackActive = false;
+                practice_.hlGreen = false;
+                practice_.hlRed = false;
+                practice_.displayState = practice_.beforeState;
+                practice_.phase = PracticePhase::AnswerShown;
+                practice_.feedback.clear();
+                if (!practice_.extraMode && !practice_.hadWrongTry) {
+                    practice_.hadWrongTry = true;
+                    mistakeBook->recordFailure(practice_.record.key, now);
+                }
+            }
+            ui::gap(8.0f);
+        }
+
+        if (ui::button("Sonraki##practice_next", finished ? ui::Btn::Primary : ui::Btn::Normal, contentW())) {
+            advanceNext();
+        }
+
+        ui::gap(8.0f);
+        if (practice_.confirmDelete) {
+            if (ui::button("Silmek için tekrar tıkla##practice_del", ui::Btn::Danger, contentW())) {
+                mistakeBook->remove(practice_.record.key);
+                practice_.hasRecord = false;
+                practice_.confirmDelete = false;
+                advanceNext();
+            }
+        } else {
+            if (ui::button("Bu pozisyonu sil##practice_del", ui::Btn::Quiet, contentW())) {
+                practice_.confirmDelete = true;
+            }
+        }
+    }
+    ImGui::EndGroup();
 }
 

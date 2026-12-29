@@ -21,7 +21,8 @@ void HudRenderer::render(
     OverlayActions& actions,
     InteractiveRect& outPanelRect,
     float dpiScale,
-    const std::array<void*, 12>& pieceTextures
+    const std::array<void*, 12>& pieceTextures,
+    MistakeBook* mistakeBook
 ) {
     float dt = std::clamp(ImGui::GetIO().DeltaTime, 0.001f, 0.1f);
     pulseClock_ += dt;
@@ -43,7 +44,7 @@ void HudRenderer::render(
     panelAnim_ += (targetPanel - panelAnim_) * std::min(1.0f, dt * 16.0f);
     if (std::abs(targetPanel - panelAnim_) < 0.004f) panelAnim_ = targetPanel; // Let the picture settle: still frames are not redrawn
     if (panelAnim_ > 0.02f) {
-        drawControlPanel(cfg, status, actions, outPanelRect, dt, pieceTextures);
+        drawControlPanel(cfg, status, actions, outPanelRect, dt, pieceTextures, mistakeBook);
     } else {
         outPanelRect.active = false;
     }

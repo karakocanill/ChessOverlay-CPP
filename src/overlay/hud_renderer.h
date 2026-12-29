@@ -5,6 +5,7 @@
 #include "analysis/game_analyzer.h"
 #include "analysis/hint_ladder.h"
 #include "analysis/live_review.h"
+#include "analysis/mistake_book.h"
 #include "analysis/player_analyzer.h"
 #include "chess/board_state.h"
 #include "engine/stockfish_uci.h"
@@ -87,6 +88,8 @@ struct OverlayStatus {
     bool fetchingGames = false;
     std::string fetchStatus;
     std::string fetchError;
+    int dueMistakes = 0;
+    PracticeEvalResult practiceEvalResult;
 };
 
 struct OverlayActions {
@@ -127,6 +130,8 @@ struct OverlayActions {
     std::string coachCalibrateUsername;
     bool advanceHintRequested = false;
     bool suppressEnterHotkey = false;
+    bool practiceEvalRequested = false;
+    PracticeEvalRequest practiceEvalReq;
 };
 
 class HudRenderer {
@@ -137,14 +142,72 @@ public:
         OverlayActions& actions,
         InteractiveRect& outPanelRect,
         float dpiScale = 1.0f,
-        const std::array<void*, 12>& pieceTextures = {}
+        const std::array<void*, 12>& pieceTextures = {},
+        MistakeBook* mistakeBook = nullptr
     );
 
 private:
+    enum class PracticePhase {
+        Idle,
+        Solving,
+        Evaluating,
+        Solved,
+        AnswerShown
+    };
+
+    struct PracticeSession {
+        bool hasRecord = false;
+        MistakeRecord record;
+        BoardState beforeState;
+        BoardState displayState;
+        PracticePhase phase = PracticePhase::Idle;
+        bool extraMode = false;
+        bool usedHint = false;
+        std::string hintText;
+        bool hadWrongTry = false;
+        bool confirmDelete = false;
+
+        std::string feedback;
+        ImU32 feedbackCol = 0;
+        bool solvedWasBest = false;
+
+        int hlFromR = -1, hlFromC = -1;
+        int hlToR = -1, hlToC = -1;
+        bool hlGreen = false;
+        bool hlRed = false;
+
+        bool slideBackActive = false;
+        int slideFromR = -1, slideFromC = -1;
+        int slideToR = -1, slideToC = -1;
+        char slidePiece = '.';
+        float slideAnim = 1.0f;
+
+        int selR = -1, selC = -1;
+        bool clickedSameSelected = false;
+        bool dragActive = false;
+        bool dragMoved = false;
+        int dragFromR = -1, dragFromC = -1;
+        ImVec2 dragStartPos{0.0f, 0.0f};
+        bool boardHovered = false;
+
+        bool promoPending = false;
+        int promoFromR = -1, promoFromC = -1;
+        int promoToR = -1, promoToC = -1;
+
+        uint64_t nextEvalId = 1;
+        uint64_t pendingEvalId = 0;
+        std::string pendingEvalUci;
+        int pendingFromR = -1, pendingFromC = -1;
+        int pendingToR = -1, pendingToC = -1;
+        float pendingEvalElapsed = 0.0f;
+
+        std::string lastExtraKey;
+    };
+
     void drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus& status, float dt, float dpiScale);
     void drawRegionSelector(OverlayConfig& cfg, OverlayActions& actions, float dpiScale);
     // Menu panel (menu_panel.cpp)
-    void drawControlPanel(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions, InteractiveRect& outPanelRect, float dt, const std::array<void*, 12>& pieceTextures);
+    void drawControlPanel(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions, InteractiveRect& outPanelRect, float dt, const std::array<void*, 12>& pieceTextures, MistakeBook* mistakeBook);
     void drawRail(ImVec2 pos, float height, const std::array<void*, 12>& pieceTextures);
     void drawHeader(OverlayConfig& cfg, const OverlayStatus& status, float width);
     void drawFooter(const OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions, ImVec2 pos, ImVec2 size);
@@ -156,7 +219,12 @@ private:
     void drawViewPage(OverlayConfig& cfg, OverlayActions& actions);
     void drawVisionPage(const OverlayConfig& cfg, const OverlayStatus& status, const std::array<void*, 12>& pieceTextures);
     void drawProfilesPage(const OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions);
-    void drawReviewPage(const OverlayStatus& status, OverlayActions& actions, float dt, const std::array<void*, 12>& pieceTextures);
+    void drawReviewPage(const OverlayStatus& status, OverlayActions& actions, float dt, const std::array<void*, 12>& pieceTextures, MistakeBook* mistakeBook);
+    void drawMistakesPage(const OverlayStatus& status, OverlayActions& actions, float dt, const std::array<void*, 12>& pieceTextures, MistakeBook* mistakeBook);
+    void drawPracticeBoard(float boardPx, float dt, const std::array<void*, 12>& pieceTextures, OverlayActions& actions, MistakeBook* mistakeBook, int64_t now);
+    void loadPracticeRecord(const MistakeRecord& rec, bool extraMode);
+    void submitPracticeTry(const std::string& uci, int fr, int fc, int tr, int tc, OverlayActions& actions, MistakeBook* mistakeBook, int64_t now);
+    void applyPracticeJudgment(const TryJudgment& j, const std::string& uci, int fr, int fc, int tr, int tc, MistakeBook* mistakeBook, int64_t now);
     void drawCareerResult(const OverlayStatus& status, OverlayActions& actions);
     void drawGameResult(const GameReviewResult& rev, float dt, const std::array<void*, 12>& pieceTextures);
     void drawReviewBoard(const GameReviewResult& review, int plyIndex, bool flipped, float boardPx, float dt, float dpiScale, const std::array<void*, 12>& pieceTextures);
@@ -202,4 +270,7 @@ private:
     std::string lastCoachFen_;
     char coachUserBuf_[128] = "";
     bool coachUserBufInit_ = false;
+
+    // Mistake practice UI state ("Hatalarım")
+    PracticeSession practice_;
 };
