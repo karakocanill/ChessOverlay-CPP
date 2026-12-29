@@ -38,7 +38,8 @@ public:
 
     // Reads a resting board again and corrects pieces in `board` that clearly look like something else.
     // Only the kind of piece is corrected, never whether a square is occupied. Returns true if anything changed.
-    bool correctPieces(const FrameBGRA& frame, const BoardRect& rect, bool flipped, char board[8][8]);
+    // When outFresh is non-null, writes the freshly recognized board into it on a successful read.
+    bool correctPieces(const FrameBGRA& frame, const BoardRect& rect, bool flipped, char board[8][8], char outFresh[8][8] = nullptr);
 
     // Computes per-square occupancy on curr and lists squares whose piece changed vs prev.
     void detectOccupancyAndChanges(

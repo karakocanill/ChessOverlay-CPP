@@ -30,6 +30,7 @@ set(APP_SOURCES
     "src/analysis/chesscom_fetcher.cpp"
     "src/analysis/coach_engine.cpp"
     "src/analysis/game_analyzer.cpp"
+    "src/analysis/hint_ladder.cpp"
     "src/analysis/live_review.cpp"
     "src/analysis/move_stabilizer.cpp"
     "src/analysis/player_analyzer.cpp"

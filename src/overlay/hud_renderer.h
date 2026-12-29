@@ -3,6 +3,7 @@
 #include "analysis/chesscom_fetcher.h"
 #include "analysis/coach_engine.h"
 #include "analysis/game_analyzer.h"
+#include "analysis/hint_ladder.h"
 #include "analysis/live_review.h"
 #include "analysis/player_analyzer.h"
 #include "chess/board_state.h"
@@ -40,6 +41,7 @@ struct OverlayConfig {
 
     // Coach Mode (Legitimate / Koç Modu)
     bool coachMode = false;
+    bool hintLadder = false;
     bool coachShowBoardBox = true;
     bool coachTrapTests = true;
     int coachTargetElo = 1000;
@@ -60,6 +62,8 @@ struct OverlayStatus {
     std::string currentFen;
     char sideToMove = 'w';
     char detectedBoard[8][8]{};
+    char seenBoard[8][8]{};           // Pieces most recently recognized directly from the board pixels
+    bool hasSeenBoard = false;
     bool fenValid = false;
     std::string fenError;
     std::string lastEventMsg;
@@ -78,6 +82,7 @@ struct OverlayStatus {
     int liveGraded[2]{};
     CoachDecision coachDecision;
     std::vector<PvLine> displayLines; // Stabilized suggestions for arrows and the move list
+    HintView hint;
     std::vector<RemoteGameSummary> fetchedGames;
     bool fetchingGames = false;
     std::string fetchStatus;
@@ -120,6 +125,7 @@ struct OverlayActions {
     bool resetLiveBotGameRequested = false;
     bool coachCalibrateRequested = false;
     std::string coachCalibrateUsername;
+    bool advanceHintRequested = false;
     bool suppressEnterHotkey = false;
 };
 

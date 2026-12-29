@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <queue>
 
@@ -449,6 +450,57 @@ bool PieceRecognizer::tryAutoCalibrate(const FrameBGRA& frame, const BoardRect& 
         "RNBQKBNR"
     };
 
+    // When the PNG bank clearly recognizes this piece theme, verify that the board matches
+    // the standard starting layout and skip any square whose piece contradicts its home label.
+    bool useBankGuard = false;
+    std::array<std::array<float, 12>, 64> bankScores{};
+    if (!bankPrototypes_.empty()) {
+        int matchedBank = 0;
+        int strongBank = 0;
+        for (int sr = 0; sr < 8; ++sr) {
+            for (int sc = 0; sc < 8; ++sc) {
+                int r = outFlipped ? (7 - sr) : sr;
+                int c = outFlipped ? (7 - sc) : sc;
+                char expected = startRows[r][c];
+                const SquarePatch& p = patches[sr * 8 + sc];
+                if (expected == '.' || !p.occupied) continue;
+
+                const bool expWhite = (expected >= 'A' && expected <= 'Z');
+                const int tStart = expWhite ? 0 : 6;
+                const int tEnd = tStart + 6;
+                auto& scArr = bankScores[sr * 8 + sc];
+                scArr.fill(-1e6f);
+                for (const auto& proto : bankPrototypes_) {
+                    int idx = pieceToIndex(proto.piece);
+                    if (idx < tStart || idx >= tEnd) continue;
+                    float scVal = 0.70f * dotProduct(p.silhouette, proto.silhouette)
+                                + 0.30f * dotProduct(p.detail, proto.detail);
+                    if (scVal > scArr[idx]) scArr[idx] = scVal;
+                }
+                int bestIdx = -1;
+                float bestVal = -1e6f;
+                for (int t = tStart; t < tEnd; ++t) {
+                    if (scArr[t] > bestVal) {
+                        bestVal = scArr[t];
+                        bestIdx = t;
+                    }
+                }
+                if (bestVal >= 0.72f) {
+                    ++strongBank;
+                    if (bestIdx == pieceToIndex(expected)) {
+                        ++matchedBank;
+                    }
+                }
+            }
+        }
+        if (strongBank >= 24) {
+            if (matchedBank < 22) {
+                return false;
+            }
+            useBankGuard = true;
+        }
+    }
+
     prototypes_.clear();
     for (int sr = 0; sr < 8; ++sr) {
         for (int sc = 0; sc < 8; ++sc) {
@@ -456,6 +508,18 @@ bool PieceRecognizer::tryAutoCalibrate(const FrameBGRA& frame, const BoardRect& 
             int c = outFlipped ? (7 - sc) : sc;
             char expected = startRows[r][c];
             if (expected != '.' && patches[sr * 8 + sc].occupied) {
+                if (useBankGuard) {
+                    const bool expWhite = (expected >= 'A' && expected <= 'Z');
+                    const int tStart = expWhite ? 0 : 6;
+                    const int tEnd = tStart + 6;
+                    const int expIdx = pieceToIndex(expected);
+                    const auto& scArr = bankScores[sr * 8 + sc];
+                    float bestOther = -1e6f;
+                    for (int t = tStart; t < tEnd; ++t) {
+                        if (t != expIdx) bestOther = std::max(bestOther, scArr[t]);
+                    }
+                    if (bestOther - scArr[expIdx] >= 0.12f) continue;
+                }
                 Prototype proto;
                 proto.piece = expected;
                 proto.silhouette = patches[sr * 8 + sc].silhouette;
@@ -579,6 +643,7 @@ bool PieceRecognizer::recognize(const FrameBGRA& frame, const BoardRect& rect, b
     std::array<std::array<float, 12>, 64> allScores{};
     double topLum = 0.0, botLum = 0.0;
     int topCnt = 0, botCnt = 0;
+    int middleCnt = 0;
     double whiteRowSum = 0.0, blackRowSum = 0.0;
     int whiteRowCnt = 0, blackRowCnt = 0;
 
@@ -588,15 +653,22 @@ bool PieceRecognizer::recognize(const FrameBGRA& frame, const BoardRect& rect, b
             patches[sr * 8 + sc] = p;
             if (p.occupied) {
                 if (sr <= 1) { topLum += p.medianFgLum; ++topCnt; }
-                if (sr >= 6) { botLum += p.medianFgLum; ++botCnt; }
+                else if (sr >= 6) { botLum += p.medianFgLum; ++botCnt; }
+                else { ++middleCnt; }
                 if (p.medianFgLum > 165.0f) { whiteRowSum += sr; ++whiteRowCnt; }
                 else if (p.medianFgLum < 85.0f) { blackRowSum += sr; ++blackRowCnt; }
             }
         }
     }
 
-    // Optional orientation guess on uncalibrated mid-game boards (only if autoFlipDetect)
-    if (!calibrated_ && autoFlipDetect) {
+    // Re-detect orientation on a new starting board even when already calibrated from an earlier game
+    if (autoFlipDetect && topCnt >= 14 && botCnt >= 14 && middleCnt <= 1) {
+        double tAvg = topLum / topCnt;
+        double bAvg = botLum / botCnt;
+        if (std::abs(bAvg - tAvg) > 25.0) {
+            ioFlipped = (tAvg > bAvg);
+        }
+    } else if (!calibrated_ && autoFlipDetect) {
         if (topCnt >= 3 && botCnt >= 3) {
             double tAvg = topLum / topCnt;
             double bAvg = botLum / botCnt;
@@ -875,18 +947,55 @@ bool PieceRecognizer::recognize(const FrameBGRA& frame, const BoardRect& rect, b
     return true;
 }
 
-bool PieceRecognizer::correctPieces(const FrameBGRA& frame, const BoardRect& rect, bool flipped, char board[8][8]) {
+bool PieceRecognizer::correctPieces(const FrameBGRA& frame, const BoardRect& rect, bool flipped, char board[8][8], char outFresh[8][8]) {
     constexpr float kClearMargin = 0.08f; // Below this the two pieces look too alike to overrule the tracked one
     char fresh[8][8]{};
     bool readFlipped = flipped;
     if (!recognize(frame, rect, readFlipped, false, fresh) || readFlipped != flipped) return false;
+    if (outFresh) {
+        std::memcpy(outFresh, fresh, sizeof(fresh));
+    }
+
+    // Keep king counts valid (1 K, 1 k) so validateForStockfish() never discards unrelated fixes.
+    auto canApplyKing = [&](char kChar, int& outOldR, int& outOldC, int& outNewR, int& outNewC) -> bool {
+        outOldR = outOldC = outNewR = outNewC = -1;
+        for (int r = 0; r < 8; ++r) {
+            for (int c = 0; c < 8; ++c) {
+                if (board[r][c] == kChar) { outOldR = r; outOldC = c; }
+                if (fresh[r][c] == kChar) { outNewR = r; outNewC = c; }
+            }
+        }
+        if (outOldR < 0 || outNewR < 0 || (outOldR == outNewR && outOldC == outNewC)) return false;
+        if (fresh[outOldR][outOldC] == '.' || board[outNewR][outNewC] == '.') return false;
+        const int fOldIdx = pieceToIndex(fresh[outOldR][outOldC]);
+        const int bNewIdx = pieceToIndex(board[outNewR][outNewC]);
+        const int kIdx = pieceToIndex(kChar);
+        if (fOldIdx < 0 || bNewIdx < 0 || kIdx < 0) return false;
+        const auto oldScores = scoreAllTypes(extractSquare(frame, rect, flipped ? 7 - outOldR : outOldR, flipped ? 7 - outOldC : outOldC));
+        const auto newScores = scoreAllTypes(extractSquare(frame, rect, flipped ? 7 - outNewR : outNewR, flipped ? 7 - outNewC : outNewC));
+        return (oldScores[fOldIdx] - oldScores[kIdx] >= kClearMargin) &&
+               (newScores[kIdx] - newScores[bNewIdx] >= kClearMargin);
+    };
 
     bool corrected = false;
+    for (char kChar : {'K', 'k'}) {
+        int oldR = -1, oldC = -1, newR = -1, newC = -1;
+        if (canApplyKing(kChar, oldR, oldC, newR, newC)) {
+            board[oldR][oldC] = fresh[oldR][oldC];
+            board[newR][newC] = kChar;
+            corrected = true;
+        }
+    }
+
     for (int r = 0; r < 8; ++r) {
         for (int c = 0; c < 8; ++c) {
             if (fresh[r][c] == board[r][c] || fresh[r][c] == '.' || board[r][c] == '.') continue;
+            if (fresh[r][c] == 'K' || fresh[r][c] == 'k' || board[r][c] == 'K' || board[r][c] == 'k') continue;
+            const int fIdx = pieceToIndex(fresh[r][c]);
+            const int bIdx = pieceToIndex(board[r][c]);
+            if (fIdx < 0 || bIdx < 0) continue;
             const auto scores = scoreAllTypes(extractSquare(frame, rect, flipped ? 7 - r : r, flipped ? 7 - c : c));
-            if (scores[pieceToIndex(fresh[r][c])] - scores[pieceToIndex(board[r][c])] < kClearMargin) continue;
+            if (scores[fIdx] - scores[bIdx] < kClearMargin) continue;
             board[r][c] = fresh[r][c];
             corrected = true;
         }

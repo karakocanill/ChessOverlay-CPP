@@ -64,6 +64,7 @@ bool ConfigManager::saveToFile(const std::string& path, const OverlayConfig& cfg
     out << "autoFlip=" << (cfg.autoFlip ? 1 : 0) << "\n";
     out << "flipped=" << (cfg.flipped ? 1 : 0) << "\n";
     out << "coachMode=" << (cfg.coachMode ? 1 : 0) << "\n";
+    out << "hintLadder=" << (cfg.hintLadder ? 1 : 0) << "\n";
     out << "coachShowBoardBox=" << (cfg.coachShowBoardBox ? 1 : 0) << "\n";
     out << "coachTrapTests=" << (cfg.coachTrapTests ? 1 : 0) << "\n";
     out << "coachTargetElo=" << cfg.coachTargetElo << "\n";
@@ -99,6 +100,7 @@ bool ConfigManager::loadFromFile(const std::string& path, OverlayConfig& cfg) co
             else if (key == "myColor") cfg.myColor = std::clamp(std::stoi(val), 0, 3);
             else if (key == "autoDetectBoard") cfg.autoDetectBoard = (std::stoi(val) != 0);
             else if (key == "coachMode") cfg.coachMode = (std::stoi(val) != 0);
+            else if (key == "hintLadder") cfg.hintLadder = (std::stoi(val) != 0);
             else if (key == "coachShowBoardBox") cfg.coachShowBoardBox = (std::stoi(val) != 0);
             else if (key == "coachTrapTests") cfg.coachTrapTests = (std::stoi(val) != 0);
             else if (key == "coachTargetElo") cfg.coachTargetElo = std::clamp(std::stoi(val), 300, 2600);

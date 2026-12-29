@@ -224,6 +224,7 @@ ChessOverlay-CPP/
 | **`Insert`** / **`F9`** | Show / hide the control panel |
 | **`Enter`** | Auto-detect & rescan the chess board *(only while the menu is open or no board has been found)* |
 | **`F3`** | Manually drag-select the board region *(with automatic grid snapping)* |
+| **`F4`** | Reveal the next step of the **Hint Ladder** *(idea → piece → move)* |
 | **`F5`** | Manually toggle side to move (`White ↔ Black`) |
 | **`F6`** | Flip board orientation *(disables auto-flip)* |
 | **`F7`** | Toggle board arrows on / off |

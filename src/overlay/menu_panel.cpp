@@ -320,6 +320,79 @@ void HudRenderer::drawLiveHero(OverlayConfig& cfg, const OverlayStatus& status, 
     const bool coach = cfg.coachMode;
     const bool fresh = status.analysis.fen == status.currentFen;
 
+    if (status.hint.enabled && status.hint.stage < 3 && status.hint.ready) {
+        ui::beginCard("##hero");
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        float w = ImGui::GetContentRegionAvail().x;
+        const bool hasEval = fresh && !status.analysis.lines.empty();
+
+        const char* stageLabel = (status.hint.stage == 0) ? "İpucu merdiveni · gizli"
+                               : (status.hint.stage == 1) ? "İpucu merdiveni · fikir"
+                                                          : "İpucu merdiveni · taş işaretli";
+        float evalW = 0.0f;
+        float topH = px(22.0f);
+        if (hasEval) {
+            const PvLine& best = status.analysis.lines.front();
+            std::string ev = formatScore(best, status.analysis.sideToMove);
+            int whiteCp = (status.analysis.sideToMove == 'w' ? 1 : -1) *
+                          (best.isMate ? (best.mateIn > 0 ? 9999 : -9999) : best.scoreCp);
+            const char* who = whiteCp > 40 ? "Beyaz önde" : whiteCp < -40 ? "Siyah önde" : "Dengede";
+            float es = compact_ ? 22.0f : 26.0f;
+            evalW = std::max(ui::measure(ui::fontDisplay(), es, ev.c_str()).x,
+                             ui::measure(ui::fontText(), 14.0f, who).x);
+            ui::drawTextRight(dl, ui::fontText(), 14.0f, ImVec2(p.x + w, p.y), ui::kMuted, who);
+            ui::drawTextRight(dl, ui::fontDisplay(), es, ImVec2(p.x + w, p.y + px(20.0f)), ui::kText, ev.c_str());
+            topH = px(20.0f + es * 1.05f);
+        }
+
+        float textW = std::max(px(100.0f), w - evalW - px(14.0f));
+        ui::drawTextFit(dl, ui::fontText(), 14.5f, p, textW,
+                        status.hint.stage == 2 ? ui::kBoxwood : ui::kMuted, stageLabel);
+        const char* body = (status.hint.stage == 0)
+            ? "Hamle gizli. Önce kendin bulmayı dene, takılırsan ipucu iste."
+            : status.hint.idea.c_str();
+        float bodySize = compact_ ? 16.0f : 18.0f;
+        ImVec2 bodySz = ui::fontSemi()->CalcTextSizeA(px(bodySize), FLT_MAX, textW, body);
+        dl->AddText(ui::fontSemi(), px(bodySize), ImVec2(p.x, p.y + px(24.0f)),
+                    ui::col(status.hint.stage == 0 ? ui::kText : ui::kIvory), body, nullptr, textW);
+        ImGui::Dummy(ImVec2(w, std::max(topH, px(24.0f) + bodySz.y)));
+
+        if (coach && !cd.threatWarning.empty()) {
+            ui::gap(8.0f);
+            ui::note(ui::kBad, cd.threatWarning.c_str());
+        }
+
+        ui::gap(12.0f);
+        const char* nextBtn = (status.hint.stage == 0) ? "İpucu göster##hint_next"
+                            : (status.hint.stage == 1) ? "Taşı göster##hint_next"
+                                                       : "Hamleyi göster##hint_next";
+        if (ui::button(nextBtn, ui::Btn::Primary, 0.0f, "F4")) {
+            actions.advanceHintRequested = true;
+        }
+
+        if (hasEval && status.analysis.lines.front().hasWdl) {
+            const PvLine& l0 = status.analysis.lines.front();
+            int win = l0.wdlWin, loss = l0.wdlLoss;
+            if (status.analysis.sideToMove == 'b') std::swap(win, loss);
+            ui::gap(14.0f);
+            ImVec2 bp = ImGui::GetCursorScreenPos();
+            wdlBar(dl, bp, w, win / 1000.0f, l0.wdlDraw / 1000.0f);
+            char a[40], b[40], c[40];
+            std::snprintf(a, sizeof(a), "Beyaz %%%.0f", win / 10.0f);
+            std::snprintf(b, sizeof(b), "Berabere %%%.0f", l0.wdlDraw / 10.0f);
+            std::snprintf(c, sizeof(c), "Siyah %%%.0f", loss / 10.0f);
+            float ty = bp.y + px(14.0f);
+            ui::drawText(dl, ui::fontText(), 14.0f, ImVec2(bp.x, ty), ui::kText, a);
+            ui::drawText(dl, ui::fontText(), 14.0f, ImVec2(bp.x + (w - ui::measure(ui::fontText(), 14.0f, b).x) * 0.5f, ty), ui::kMuted, b);
+            ui::drawTextRight(dl, ui::fontText(), 14.0f, ImVec2(bp.x + w, ty), ui::kMuted, c);
+            ImGui::Dummy(ImVec2(w, px(32.0f)));
+        }
+
+        ui::endCard();
+        return;
+    }
+
     std::string uci;
     std::string caption;
     if (coach) {
@@ -636,8 +709,11 @@ void HudRenderer::drawCoachPage(OverlayConfig& cfg, const OverlayStatus& status,
         std::snprintf(coachUserBuf_, sizeof(coachUserBuf_), "%s", initName.c_str());
     }
 
-    if (ui::toggleRow("coach_on", "Koç modu", "En güçlü hamle yerine senin seviyene uyan hamleyi önerir ve nedenini açıklar.", &cfg.coachMode, nullptr, false)) {
+    if (ui::toggleRow("coach_on", "Koç modu", "En güçlü hamle yerine senin seviyene uyan hamleyi önerir ve nedenini açıklar.", &cfg.coachMode)) {
         actions.applyEngineConfig = true;
+        actions.configChanged = true;
+    }
+    if (ui::toggleRow("hint_ladder", "İpucu merdiveni", "Hamleyi gizler; F4 ile önce fikri, sonra taşı, en son hamleyi gösterir.", &cfg.hintLadder, "F4", false)) {
         actions.configChanged = true;
     }
     ui::gap(8.0f);

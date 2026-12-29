@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cfloat>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -56,7 +57,8 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
     float sq = static_cast<float>(r.size) / 8.0f;
     // Arrows fade in once per position and then stand still. A steady picture is easier to read,
     // and the full-screen window only has to be redrawn when something really changed.
-    const bool haveArrows = cfg.coachMode ? status.coachDecision.active : !status.displayLines.empty();
+    const bool haveArrows = (cfg.coachMode ? status.coachDecision.active : !status.displayLines.empty()) ||
+                            (status.hint.enabled && status.hint.ready);
     if (!haveArrows) {
         shownArrows_.clear();
     } else if (shownArrows_ != status.currentFen) {
@@ -148,8 +150,22 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
         dl->AddText(ImVec2(barX0 + 2, labelY), IM_COL32(242, 246, 252, 255), evalStr.c_str());
     }
 
+    // Last line of defence: never draw an arrow whose move is impossible for the piece on its start square
+    // (checking both the tracked board and the pieces most recently recognized from the board pixels).
+    auto arrowMatchesBoard = [&](const std::string& uci, char expectedSide) -> bool {
+        if (uci.size() < 4) return false;
+        if (status.fenValid && !BoardState::canMovePiece(status.detectedBoard, uci, expectedSide)) {
+            return false;
+        }
+        if (status.hasSeenBoard && !BoardState::canMovePiece(status.seenBoard, uci, expectedSide)) {
+            return false;
+        }
+        return true;
+    };
+
     // Opponent's threat, drawn below the suggestions
-    if (cfg.showThreat && cfg.showArrows && showForSide && haveArrows && status.threatUci.size() >= 4) {
+    const char oppSide = (status.sideToMove == 'w') ? 'b' : 'w';
+    if (cfg.showThreat && cfg.showArrows && showForSide && haveArrows && arrowMatchesBoard(status.threatUci, oppSide)) {
         int fr = 0, fc = 0, tr = 0, tc = 0;
         if (uciToBoardRC(status.threatUci.substr(0, 2), fr, fc) && uciToBoardRC(status.threatUci.substr(2, 2), tr, tc)) {
             ImVec2 to = squareCenter(r, tr, tc, cfg.flipped);
@@ -160,10 +176,95 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
         }
     }
 
+    // Hint ladder stage 2: soft pulse-free glow on the START square of the best suggestion (no destination)
+    if (status.hint.enabled && status.hint.ready && status.hint.stage == 2 &&
+        cfg.showArrows && showForSide && status.hint.fromSquare.size() == 2) {
+        int fr = 0, fc = 0;
+        if (uciToBoardRC(status.hint.fromSquare, fr, fc)) {
+            bool okPiece = true;
+            if (status.fenValid) {
+                const char p = status.detectedBoard[fr][fc];
+                okPiece = (status.sideToMove == 'w') ? (p >= 'A' && p <= 'Z') : (p >= 'a' && p <= 'z');
+            }
+            if (okPiece) {
+                int sr = cfg.flipped ? (7 - fr) : fr;
+                int sc = cfg.flipped ? (7 - fc) : fc;
+                ImVec2 p0(r.x + sc * sq, r.y + sr * sq);
+                ImVec2 p1(p0.x + sq, p0.y + sq);
+                float inset = 2.0f * dpiScale;
+                dl->AddRectFilled(p0, p1, IM_COL32(222, 172, 95, static_cast<int>(54 * arrowFade_)), 4.0f);
+                dl->AddRect(ImVec2(p0.x + inset, p0.y + inset), ImVec2(p1.x - inset, p1.y - inset),
+                            IM_COL32(222, 172, 95, static_cast<int>(115 * arrowFade_)), 4.0f, 0, 5.0f * dpiScale);
+                dl->AddRect(p0, p1, IM_COL32(239, 230, 207, static_cast<int>(215 * arrowFade_)), 4.0f, 0, 2.2f * dpiScale);
+            }
+        }
+    }
+
+    // Hint ladder HUD box below the board (or above if there is no room); replaces coach box below stage 3
+    if (status.hint.enabled && status.hint.ready && status.hint.stage < 3 && cfg.showArrows && showForSide) {
+        const char* keyPrompt = (status.hint.stage == 0) ? "F4: ipucu"
+                              : (status.hint.stage == 1) ? "F4: taşı göster"
+                                                         : "F4: hamleyi göster";
+        const std::string threat = cfg.coachMode ? status.coachDecision.threatWarning : std::string();
+        const float padX = 10.0f * dpiScale;
+        const float padY = 8.0f * dpiScale;
+        const float fontSz = ImGui::GetFontSize();
+        const float lineH = ImGui::GetTextLineHeight();
+        const float maxBoxW = std::clamp(static_cast<float>(r.size), 280.0f * dpiScale, 520.0f * dpiScale);
+
+        ImVec2 promptSz = ImGui::GetFont()->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, keyPrompt);
+        float boxW = maxBoxW;
+        if (status.hint.stage == 0 && threat.empty()) {
+            boxW = std::min(maxBoxW, std::max(promptSz.x + padX * 2.0f, 120.0f * dpiScale));
+        }
+        const float wrapW = std::max(40.0f * dpiScale, boxW - padX * 2.0f);
+
+        ImVec2 ideaSz(0.0f, 0.0f);
+        if (status.hint.stage >= 1 && !status.hint.idea.empty()) {
+            ideaSz = ImGui::GetFont()->CalcTextSizeA(fontSz, FLT_MAX, wrapW, status.hint.idea.c_str());
+        }
+        ImVec2 threatSz(0.0f, 0.0f);
+        if (!threat.empty()) {
+            threatSz = ImGui::GetFont()->CalcTextSizeA(fontSz, FLT_MAX, wrapW, threat.c_str());
+        }
+
+        float boxH = padY * 2.0f + lineH;
+        if (ideaSz.y > 0.0f) boxH += ideaSz.y + 4.0f * dpiScale;
+        if (threatSz.y > 0.0f) boxH += threatSz.y + 4.0f * dpiScale;
+
+        const float dispH = ImGui::GetIO().DisplaySize.y;
+        const float bx = static_cast<float>(r.x);
+        const float by = (r.y + r.size + boxH + 10.0f < dispH)
+            ? (r.y + r.size + 8.0f)
+            : std::max(8.0f, static_cast<float>(r.y) - boxH - 8.0f);
+
+        const ImVec2 b0(bx, by);
+        const ImVec2 b1(bx + boxW, by + boxH);
+        const ImU32 borderCol = !threat.empty() ? IM_COL32(239, 68, 68, 220)
+                              : (status.hint.stage == 2 ? IM_COL32(222, 172, 95, 210)
+                                                        : IM_COL32(34, 211, 102, 180));
+        dl->AddRectFilled(b0, b1, IM_COL32(19, 38, 31, 240), 8.0f);
+        dl->AddRect(b0, b1, borderCol, 8.0f, 0, 1.8f);
+
+        float curY = by + padY;
+        if (ideaSz.y > 0.0f) {
+            dl->AddText(ImGui::GetFont(), fontSz, ImVec2(bx + padX, curY), IM_COL32(236, 242, 248, 255),
+                status.hint.idea.c_str(), nullptr, wrapW);
+            curY += ideaSz.y + 4.0f * dpiScale;
+        }
+        dl->AddText(ImGui::GetFont(), fontSz, ImVec2(bx + padX, curY),
+            status.hint.stage == 0 ? ui::kIvory : ui::kBoxwood, keyPrompt);
+        curY += lineH + 4.0f * dpiScale;
+        if (threatSz.y > 0.0f) {
+            dl->AddText(ImGui::GetFont(), fontSz, ImVec2(bx + padX, curY), IM_COL32(252, 105, 110, 255),
+                threat.c_str(), nullptr, wrapW);
+        }
+    }
+
     if (cfg.coachMode && cfg.showArrows && showForSide && status.coachDecision.active) {
         const CoachDecision& cd = status.coachDecision;
         auto drawCoachMove = [&](const std::string& uci, ImU32 arrowCol, ImU32 sqFill, ImU32 sqBorder, float thicknessScale, int badge) {
-            if (uci.size() < 4) return;
+            if (!arrowMatchesBoard(uci, status.sideToMove)) return;
             int fr, fc, tr, tc;
             if (!uciToBoardRC(uci.substr(0, 2), fr, fc)) return;
             if (!uciToBoardRC(uci.substr(2, 2), tr, tc)) return;
@@ -270,19 +371,10 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
         linesToDraw.reserve(maxAllowed);
         for (const PvLine& line : status.displayLines) {
             if (static_cast<int>(linesToDraw.size()) >= maxAllowed) break;
-            if (line.uciMove.size() < 4) continue;
+            if (!arrowMatchesBoard(line.uciMove, status.sideToMove)) continue;
             int fr = 0, fc = 0, tr = 0, tc = 0;
             if (!uciToBoardRC(line.uciMove.substr(0, 2), fr, fc)) continue;
             if (!uciToBoardRC(line.uciMove.substr(2, 2), tr, tc)) continue;
-            if (status.fenValid) {
-                char piece = status.detectedBoard[fr][fc];
-                bool isWhitePiece = (piece >= 'A' && piece <= 'Z');
-                bool isBlackPiece = (piece >= 'a' && piece <= 'z');
-                if ((status.sideToMove == 'w' && !isWhitePiece) ||
-                    (status.sideToMove == 'b' && !isBlackPiece)) {
-                    continue;
-                }
-            }
             bool dup = false;
             for (const PvLine* existing : linesToDraw) {
                 if (existing->uciMove == line.uciMove) {

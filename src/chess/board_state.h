@@ -40,6 +40,11 @@ struct BoardState {
     bool isSquareAttacked(int r, int c, char byColor) const;
     ValidationResult validateForStockfish() const;
 
+    // Checks whether the piece standing on the move's start square in `b` can physically make `uci`
+    // (movement pattern, unobstructed path, friendly-piece collision, pawn capture/en-passant, castling).
+    // When expectedSide is 'w' or 'b', the piece must also belong to that side.
+    static bool canMovePiece(const char b[8][8], const std::string& uci, char expectedSide = 0);
+
     // Infers move directly from visually changed squares using prev board knowledge.
     static bool inferMoveFromChangedSquares(
         const BoardState& prev,

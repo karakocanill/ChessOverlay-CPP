@@ -36,6 +36,75 @@ std::string updateCastlingRights(std::string current, const char b[8][8]) {
     return res.empty() ? "-" : res;
 }
 
+bool canMovePieceRC(const char b[8][8], int fr, int fc, int tr, int tc, char expectedSide) {
+    if (fr < 0 || fr > 7 || fc < 0 || fc > 7 || tr < 0 || tr > 7 || tc < 0 || tc > 7) return false;
+    if (fr == tr && fc == tc) return false;
+
+    const char piece = b[fr][fc];
+    if (!isPiece(piece)) return false;
+    const char col = pieceColor(piece);
+    if (expectedSide != 0 && col != expectedSide) return false;
+
+    const char target = b[tr][tc];
+    if (isPiece(target) && pieceColor(target) == col) return false;
+
+    const bool white = (col == 'w');
+    const int dr = tr - fr;
+    const int dc = tc - fc;
+    const int adr = std::abs(dr);
+    const int adc = std::abs(dc);
+
+    auto clearPath = [&]() {
+        const int sr = (dr > 0) - (dr < 0);
+        const int sc = (dc > 0) - (dc < 0);
+        for (int r = fr + sr, c = fc + sc; r != tr || c != tc; r += sr, c += sc) {
+            if (isPiece(b[r][c])) return false;
+        }
+        return true;
+    };
+
+    switch (std::tolower(static_cast<unsigned char>(piece))) {
+        case 'n':
+            return (adr == 1 && adc == 2) || (adr == 2 && adc == 1);
+        case 'b':
+            return adr == adc && adr > 0 && clearPath();
+        case 'r':
+            return (adr == 0) != (adc == 0) && clearPath();
+        case 'q':
+            return (adr == adc || adr == 0 || adc == 0) && (adr + adc > 0) && clearPath();
+        case 'k': {
+            if (adr <= 1 && adc <= 1 && adr + adc > 0) return true;
+            const int home = white ? 7 : 0;
+            if (fr == home && tr == home && fc == 4 && (tc == 6 || tc == 2)) {
+                const int rookC = (tc == 6) ? 7 : 0;
+                const char rook = white ? 'R' : 'r';
+                if (b[home][rookC] != rook) return false;
+                for (int c = std::min(4, rookC) + 1; c < std::max(4, rookC); ++c) {
+                    if (isPiece(b[home][c])) return false;
+                }
+                return true;
+            }
+            return false;
+        }
+        case 'p': {
+            const int dir = white ? -1 : 1;
+            if (dc == 0) {
+                if (isPiece(target)) return false;
+                if (dr == dir) return true;
+                return dr == 2 * dir && fr == (white ? 6 : 1) && !isPiece(b[fr + dir][fc]);
+            }
+            if (adc == 1 && dr == dir) {
+                if (isPiece(target)) return true;
+                const char enemyPawn = white ? 'p' : 'P';
+                return fr == (white ? 3 : 4) && b[fr][tc] == enemyPawn;
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
 } // namespace
 
 BoardState BoardState::startingPosition() {
@@ -288,6 +357,21 @@ BoardState::ValidationResult BoardState::validateForStockfish() const {
     return {true, "Gecerli"};
 }
 
+bool BoardState::canMovePiece(const char b[8][8], const std::string& uci, char expectedSide) {
+    if (uci.size() < 4) return false;
+    const char f1 = static_cast<char>(std::tolower(static_cast<unsigned char>(uci[0])));
+    const char r1 = uci[1];
+    const char f2 = static_cast<char>(std::tolower(static_cast<unsigned char>(uci[2])));
+    const char r2 = uci[3];
+    if (f1 < 'a' || f1 > 'h' || r1 < '1' || r1 > '8') return false;
+    if (f2 < 'a' || f2 > 'h' || r2 < '1' || r2 > '8') return false;
+    const int fc = f1 - 'a';
+    const int fr = '8' - r1;
+    const int tc = f2 - 'a';
+    const int tr = '8' - r2;
+    return canMovePieceRC(b, fr, fc, tr, tc, expectedSide);
+}
+
 bool BoardState::inferMoveFromChangedSquares(
     const BoardState& prev,
     const std::vector<std::pair<int, int>>& changedSquares,
@@ -322,6 +406,9 @@ bool BoardState::inferMoveFromChangedSquares(
         char target = prev.board[toR][toC];
         char mCol = pieceColor(moving);
         if (isPiece(target) && pieceColor(target) == mCol) {
+            return false;
+        }
+        if (!canMovePieceRC(prev.board, fromR, fromC, toR, toC, mCol)) {
             return false;
         }
 
