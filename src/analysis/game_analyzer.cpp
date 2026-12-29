@@ -1,4 +1,5 @@
 #include "analysis/game_analyzer.h"
+#include "analysis/mistake_reason.h"
 
 #include "chess/board_state.h"
 #include "engine/stockfish_uci.h"
@@ -32,10 +33,12 @@ struct PosEval {
     int whiteCp = 0;
     bool isMate = false;
     int whiteMate = 0;
+    int sideMateIn = 0;
     double whiteWinPct = 50.0;
     double secondBestWhiteWinPct = 50.0;
     bool hasSecond = false;
     std::string bestMoveUci;
+    std::string bestPv;
 };
 
 PosEval evalPosition(StockfishUCI& sf, const std::string& fen, int moveTimeMs, const std::atomic<bool>& cancelFlag) {
@@ -60,7 +63,9 @@ PosEval evalPosition(StockfishUCI& sf, const std::string& fen, int moveTimeMs, c
     if (!res.lines.empty()) {
         const auto& l0 = res.lines[0];
         pe.bestMoveUci = l0.uciMove;
+        pe.bestPv = !l0.pv.empty() ? l0.pv : l0.uciMove;
         pe.isMate = l0.isMate;
+        pe.sideMateIn = l0.mateIn;
         pe.whiteMate = (stm == 'w') ? l0.mateIn : -l0.mateIn;
         pe.whiteCp = (stm == 'w') ? l0.scoreCp : -l0.scoreCp;
         pe.whiteWinPct = cpToWhiteWinPct(pe.whiteCp, pe.isMate, pe.whiteMate);
@@ -272,6 +277,21 @@ void GameAnalyzer::workerFunc(std::string stockfishPath, ParsedGame game, int mo
         am.winPctAfter = after.whiteWinPct;
         am.accuracy = acc;
         am.classification = cls;
+        if ((cls == MoveClass::Mistake || cls == MoveClass::Blunder) &&
+            (!after.bestPv.empty() || (after.isMate && after.sideMateIn > 0))) {
+            BoardState beforeBs;
+            if (BoardState::fromFen(ply.beforeFen, beforeBs)) {
+                const bool refMates = after.isMate && after.sideMateIn > 0;
+                const bool missedMate = before.isMate && (ply.isWhite ? before.whiteMate > 0 : before.whiteMate < 0);
+                const MistakeReason mr = explainMistake(
+                    beforeBs, ply.uci, before.bestMoveUci,
+                    after.bestPv, refMates, after.sideMateIn, missedMate
+                );
+                if (mr.kind != MistakeReasonKind::None && !mr.text.empty()) {
+                    am.mistakeReason = mr.text;
+                }
+            }
+        }
         analyzed.push_back(std::move(am));
     }
 

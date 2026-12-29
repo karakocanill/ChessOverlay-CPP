@@ -1,5 +1,6 @@
 #include "analysis/mistake_book.h"
 #include "analysis/live_review.h"
+#include "analysis/mistake_reason.h"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -19,7 +20,8 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kFileHeader = "MISTAKE_BOOK_V1";
+constexpr const char* kFileHeaderV1 = "MISTAKE_BOOK_V1";
+constexpr const char* kFileHeaderV2 = "MISTAKE_BOOK_V2";
 constexpr double kAcceptableWinLoss = 5.0;
 constexpr int kIntervalDays[4] = {1, 3, 7, 21};
 
@@ -173,12 +175,15 @@ void writeRecordLine(std::ostream& out, const MistakeRecord& rec) {
         if (i > 0) oss << ',';
         oss << rec.lines[i].uci << ':' << rec.lines[i].loss;
     }
+    oss << '\t' << rec.refutationPv
+        << '\t' << (rec.refutationMates ? 1 : 0)
+        << '\t' << rec.refutationMateIn;
     out << oss.str();
 }
 
 bool parseRecordLine(const std::string& line, MistakeRecord& out) {
     const auto cols = splitBy(line, '\t');
-    if (cols.size() != 12) return false;
+    if (cols.size() != 12 && cols.size() != 15) return false;
 
     const std::string& fen = cols[0];
     if (!sanitizeFenForLine(fen)) return false;
@@ -187,8 +192,8 @@ bool parseRecordLine(const std::string& line, MistakeRecord& out) {
     if (!BoardState::fromFen(fen, bs) || !bs.validateForStockfish().valid) return false;
 
     const std::string playedUci = normalizeUci(cols[1]);
-    BoardState tmp;
-    if (!isValidPracticeUci(bs, playedUci) || !bs.afterMove(playedUci, tmp)) return false;
+    BoardState afterPlayed;
+    if (!isValidPracticeUci(bs, playedUci) || !bs.afterMove(playedUci, afterPlayed)) return false;
 
     int clsInt = 0;
     if (!parseStrictInt(cols[2], clsInt, static_cast<int>(MoveClass::Mistake), static_cast<int>(MoveClass::Blunder))) {
@@ -228,6 +233,21 @@ bool parseRecordLine(const std::string& line, MistakeRecord& out) {
     std::vector<MistakeLine> validLines;
     if (!validateAndBuildLines(bs, rawLines, validLines)) return false;
 
+    std::string refPv;
+    bool refMates = false;
+    int refMateIn = 0;
+    if (cols.size() == 15) {
+        for (char c : cols[12]) {
+            if (c == '\t' || c == '\r' || c == '\n') return false;
+        }
+        int refMatesInt = 0;
+        if (!parseStrictInt(cols[13], refMatesInt, 0, 1)) return false;
+        if (!parseStrictInt(cols[14], refMateIn, 0, 1000)) return false;
+        refPv = sanitizeRefutationPv(afterPlayed, cols[12], 6);
+        refMates = (refMatesInt != 0 && refMateIn > 0);
+        if (!refMates) refMateIn = 0;
+    }
+
     out = MistakeRecord{};
     out.key = StockfishUCI::positionKey(fen);
     out.beforeFen = fen;
@@ -237,6 +257,9 @@ bool parseRecordLine(const std::string& line, MistakeRecord& out) {
     out.bestWinPct = bestWinPct;
     out.bestIsMate = (bestIsMateInt != 0);
     out.lines = std::move(validLines);
+    out.refutationPv = std::move(refPv);
+    out.refutationMates = refMates;
+    out.refutationMateIn = refMateIn;
     out.seen = seen;
     out.level = level;
     out.dueAt = dueAt;
@@ -537,7 +560,7 @@ bool MistakeBook::loadLocked() {
 
         if (firstNonEmpty) {
             firstNonEmpty = false;
-            if (line == kFileHeader) continue;
+            if (line == kFileHeaderV1 || line == kFileHeaderV2) continue;
             if (line.rfind("MISTAKE_BOOK_V", 0) == 0) {
                 // Unknown file version: never overwrite it.
                 readFailed_ = true;
@@ -584,7 +607,7 @@ bool MistakeBook::saveLocked() const {
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out.is_open()) return false;
-        out << kFileHeader << '\n';
+        out << kFileHeaderV2 << '\n';
         for (const auto& rec : records_) {
             writeRecordLine(out, rec);
             out << '\n';
@@ -643,11 +666,15 @@ bool MistakeBook::addMistake(const MistakeSample& sample, int64_t now) {
 
     const std::string key = StockfishUCI::positionKey(sample.beforeFen);
     const int64_t safeNow = std::max<int64_t>(0, now);
+    const std::string cleanPv = sanitizeRefutationPv(tmp, sample.refutationPv, 6);
+    const bool cleanMates = sample.refutationMates && sample.refutationMateIn > 0;
+    const int cleanMateIn = cleanMates ? std::clamp(sample.refutationMateIn, 1, 1000) : 0;
 
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = std::find_if(records_.begin(), records_.end(),
                            [&](const MistakeRecord& r) { return r.key == key; });
     if (it != records_.end()) {
+        const bool samePlayed = (it->playedUci == playedUci);
         it->beforeFen = sample.beforeFen;
         it->playedUci = playedUci;
         it->cls = sample.cls;
@@ -655,6 +682,11 @@ bool MistakeBook::addMistake(const MistakeSample& sample, int64_t now) {
         it->bestWinPct = std::clamp(sample.bestWinPct, 0.0, 100.0);
         it->bestIsMate = sample.bestIsMate;
         it->lines = std::move(validLines);
+        if (!cleanPv.empty() || cleanMates || !samePlayed) {
+            it->refutationPv = cleanPv;
+            it->refutationMates = cleanMates;
+            it->refutationMateIn = cleanMateIn;
+        }
         it->seen = std::min(1000000, it->seen + 1);
         it->level = 0;
         it->dueAt = safeNow;
@@ -670,6 +702,9 @@ bool MistakeBook::addMistake(const MistakeSample& sample, int64_t now) {
         rec.bestWinPct = std::clamp(sample.bestWinPct, 0.0, 100.0);
         rec.bestIsMate = sample.bestIsMate;
         rec.lines = std::move(validLines);
+        rec.refutationPv = cleanPv;
+        rec.refutationMates = cleanMates;
+        rec.refutationMateIn = cleanMateIn;
         rec.seen = 1;
         rec.level = 0;
         rec.dueAt = safeNow;
@@ -678,6 +713,35 @@ bool MistakeBook::addMistake(const MistakeSample& sample, int64_t now) {
         records_.push_back(std::move(rec));
         evictIfNeededLocked();
     }
+
+    if (!path_.empty()) {
+        return saveLocked();
+    }
+    return true;
+}
+
+bool MistakeBook::updateReason(const std::string& key, const std::string& playedUci,
+                               const std::string& refutationPv, bool refutationMates, int refutationMateIn) {
+    const std::string normPlayed = normalizeUci(playedUci);
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = std::find_if(records_.begin(), records_.end(),
+                           [&](const MistakeRecord& r) { return r.key == key; });
+    if (it == records_.end() || it->playedUci != normPlayed) return false;
+
+    BoardState bs;
+    BoardState afterPlayed;
+    if (!BoardState::fromFen(it->beforeFen, bs) || !bs.afterMove(it->playedUci, afterPlayed)) {
+        return false;
+    }
+
+    const std::string cleanPv = sanitizeRefutationPv(afterPlayed, refutationPv, 6);
+    const bool cleanMates = refutationMates && refutationMateIn > 0;
+    const int cleanMateIn = cleanMates ? std::clamp(refutationMateIn, 1, 1000) : 0;
+    if (cleanPv.empty() && !cleanMates) return false;
+
+    it->refutationPv = cleanPv;
+    it->refutationMates = cleanMates;
+    it->refutationMateIn = cleanMateIn;
 
     if (!path_.empty()) {
         return saveLocked();

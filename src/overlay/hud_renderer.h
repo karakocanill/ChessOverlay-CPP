@@ -6,6 +6,7 @@
 #include "analysis/hint_ladder.h"
 #include "analysis/live_review.h"
 #include "analysis/mistake_book.h"
+#include "analysis/mistake_reason.h"
 #include "analysis/player_analyzer.h"
 #include "chess/board_state.h"
 #include "engine/stockfish_uci.h"
@@ -14,6 +15,7 @@
 #include "vision/board_detector.h"
 
 #include <array>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -26,6 +28,7 @@ struct OverlayConfig {
     bool showEvalBar = true;
     bool showThreat = true;        // Red arrow: what the opponent does if you ignore it
     bool showMoveBadge = true;     // Quality badge on the last move
+    bool showMistakeReason = true; // Short explanation box after a user Mistake/Blunder
     bool showBoardBounds = false;  // OFF by default so no lock trace remains on screen
 
     bool autoDetectBoard = true;
@@ -79,6 +82,7 @@ struct OverlayStatus {
     int liveRecordedPlies = 0;
     std::string threatUci;            // Opponent's threat in currentFen, empty when there is none
     MoveVerdict lastVerdict;
+    LiveMistakeNotice lastMistake;
     double liveAccuracy[2]{};         // [0] black, [1] white
     int liveGraded[2]{};
     CoachDecision coachDecision;
@@ -160,12 +164,27 @@ private:
         MistakeRecord record;
         BoardState beforeState;
         BoardState displayState;
+        BoardState settledDisplayState;
         PracticePhase phase = PracticePhase::Idle;
         bool extraMode = false;
         bool usedHint = false;
         std::string hintText;
         bool hadWrongTry = false;
         bool confirmDelete = false;
+
+        MistakeReason reason;
+        bool hasReason = false;
+
+        // "Cezasını göster" punishment line playback
+        bool punishActive = false;
+        bool punishFinished = false;
+        std::vector<std::string> punishMoves;
+        std::vector<BoardState> punishStates;
+        int punishStep = 0;
+        float punishTimer = 0.0f;
+        int punishFromR = -1, punishFromC = -1;
+        int punishToR = -1, punishToC = -1;
+        char punishMovedPiece = '.';
 
         std::string feedback;
         ImU32 feedbackCol = 0;
@@ -223,6 +242,8 @@ private:
     void drawMistakesPage(const OverlayStatus& status, OverlayActions& actions, float dt, const std::array<void*, 12>& pieceTextures, MistakeBook* mistakeBook);
     void drawPracticeBoard(float boardPx, float dt, const std::array<void*, 12>& pieceTextures, OverlayActions& actions, MistakeBook* mistakeBook, int64_t now);
     void loadPracticeRecord(const MistakeRecord& rec, bool extraMode);
+    void startPracticePunishment();
+    void stopPracticePunishment(bool restoreDisplay = false);
     void submitPracticeTry(const std::string& uci, int fr, int fc, int tr, int tc, OverlayActions& actions, MistakeBook* mistakeBook, int64_t now);
     void applyPracticeJudgment(const TryJudgment& j, const std::string& uci, int fr, int fc, int tr, int tc, MistakeBook* mistakeBook, int64_t now);
     void drawCareerResult(const OverlayStatus& status, OverlayActions& actions);
@@ -273,4 +294,8 @@ private:
 
     // Mistake practice UI state ("Hatalarım")
     PracticeSession practice_;
+
+    // Live "Neden hata?" box 12 s timeout tracking
+    uint64_t shownMistakeId_ = 0;
+    std::chrono::steady_clock::time_point mistakeShownAt_{};
 };

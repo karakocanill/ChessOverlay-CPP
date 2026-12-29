@@ -33,6 +33,7 @@ struct AnalyzedMove {
     double winPctAfter = 50.0;  // White perspective
     double accuracy = 100.0;
     MoveClass classification = MoveClass::Best;
+    std::string mistakeReason;  // Short Turkish explanation for Mistake/Blunder
 };
 
 struct GameReviewResult {

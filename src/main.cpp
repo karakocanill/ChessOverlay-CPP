@@ -4,6 +4,7 @@
 #include "analysis/hint_ladder.h"
 #include "analysis/live_review.h"
 #include "analysis/mistake_book.h"
+#include "analysis/mistake_reason.h"
 #include "analysis/move_stabilizer.h"
 #include "analysis/player_analyzer.h"
 #include "capture/screen_capture.h"
@@ -871,22 +872,27 @@ int runSelfTest() {
 
         ConfigManager cm(tmpDir.string());
         OverlayConfig c1;
+        if (!c1.showMistakeReason) {
+            std::cerr << "[FAIL] OverlayConfig::showMistakeReason default should be true.\n";
+            return 1;
+        }
         c1.targetElo = 400;
         c1.arrowCount = 5;
         c1.antiObs = false;
         c1.showBoardBounds = true;
         c1.hintLadder = true;
+        c1.showMistakeReason = false;
         if (!cm.saveProfile("400_elo", c1)) {
             std::cerr << "[FAIL] ConfigManager saveProfile failed.\n";
             return 1;
         }
         OverlayConfig c2;
-        if (!cm.loadLastConfig(c2) || c2.targetElo != 400 || c2.arrowCount != 5 || c2.antiObs || !c2.showBoardBounds || !c2.hintLadder) {
+        if (!cm.loadLastConfig(c2) || c2.targetElo != 400 || c2.arrowCount != 5 || c2.antiObs || !c2.showBoardBounds || !c2.hintLadder || c2.showMistakeReason) {
             std::cerr << "[FAIL] ConfigManager loadLastConfig mismatch.\n";
             return 1;
         }
         OverlayConfig c3;
-        if (!cm.loadProfile("400_elo", c3) || c3.targetElo != 400 || !c3.hintLadder || cm.listProfiles().size() != 1) {
+        if (!cm.loadProfile("400_elo", c3) || c3.targetElo != 400 || !c3.hintLadder || c3.showMistakeReason || cm.listProfiles().size() != 1) {
             std::cerr << "[FAIL] ConfigManager loadProfile/listProfiles failed.\n";
             return 1;
         }
@@ -1811,6 +1817,282 @@ int runSelfTest() {
         std::cout << "[PASS] MistakePractice: recording, MistakeBook, spaced repetition, judging, blackout\n";
     }
 
+    // 19. Mistake Reason ("Neden hata?"): all kinds, edge cases, black as user, V1 load, late reason
+    {
+        auto fail = [](const char* what) { std::cerr << "[FAIL] MistakeReason: " << what << "\n"; return 1; };
+
+        auto checkNoBest = [&](const MistakeReason& r, const std::string& bestUci, bool checkSquares) {
+            if (r.text.empty()) return false;
+            if (!bestUci.empty() && r.text.find(bestUci) != std::string::npos) return false;
+            if (checkSquares && bestUci.size() >= 4) {
+                if (r.text.find(bestUci.substr(0, 2)) != std::string::npos) return false;
+                if (r.text.find(bestUci.substr(2, 2)) != std::string::npos) return false;
+            }
+            return true;
+        };
+
+        // 19a. All 8 MistakeReasonKind cases with real legal positions
+        {
+            BoardState bs;
+
+            // 1. OpponentMate (mate in 1 & mate in 2)
+            BoardState::fromFen("rnbqkbnr/pppp1ppp/8/4p3/6P1/8/PPPPPP1P/RNBQKBNR w KQkq - 0 2", bs);
+            auto r1 = explainMistake(bs, "f2f3", "b1c3", "d8h4", true, 1, false);
+            if (r1.kind != MistakeReasonKind::OpponentMate || r1.replyUci != "d8h4" || r1.line.size() != 1 ||
+                r1.text.find("1") == std::string::npos || r1.text.find("mat") == std::string::npos ||
+                !checkNoBest(r1, "b1c3", true)) {
+                return fail("OpponentMate (M1)");
+            }
+
+            BoardState::fromFen("4r1k1/5ppp/8/8/8/8/3q2PP/R6K w - - 0 1", bs);
+            auto r1b = explainMistake(bs, "a1b1", "h2h3", "e8e1 b1e1 d2e1", true, 2, false);
+            if (r1b.kind != MistakeReasonKind::OpponentMate || r1b.replyUci != "e8e1" || r1b.line.size() != 3 ||
+                r1b.text.find("2") == std::string::npos || r1b.text.find("mat") == std::string::npos ||
+                !checkNoBest(r1b, "h2h3", true)) {
+                return fail("OpponentMate (M2)");
+            }
+
+            // 2. MissedMate
+            BoardState::fromFen("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4", bs);
+            auto r2 = explainMistake(bs, "h5e2", "h5f7", "f8c5 g1f3 d7d6 d2d3", false, 0, true);
+            if (r2.kind != MistakeReasonKind::MissedMate || r2.replyUci != "f8c5" || r2.line.size() != 4 ||
+                r2.text.find("mat") == std::string::npos || !checkNoBest(r2, "h5f7", true)) {
+                return fail("MissedMate");
+            }
+
+            // 3. MovedPieceLost
+            BoardState::fromFen("rnbqkb1r/pppp1ppp/5n2/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 2 3", bs);
+            auto r3 = explainMistake(bs, "d1h5", "b1c3", "f6h5 g1f3 b8c6 d2d3", false, 0, false);
+            if (r3.kind != MistakeReasonKind::MovedPieceLost || r3.replyUci != "f6h5" || r3.line.size() != 4 ||
+                r3.text.find("vezir") == std::string::npos || !checkNoBest(r3, "b1c3", true)) {
+                return fail("MovedPieceLost");
+            }
+
+            // 4. OtherPieceLost
+            BoardState::fromFen("4r1k1/5ppp/8/8/4N3/8/5PPP/6K1 w - - 0 1", bs);
+            auto r4 = explainMistake(bs, "g1f1", "e4c3", "e8e4 g2g3 g7g6 h2h3", false, 0, false);
+            if (r4.kind != MistakeReasonKind::OtherPieceLost || r4.replyUci != "e8e4" || r4.line.size() != 4 ||
+                r4.text.find("at") == std::string::npos || !checkNoBest(r4, "e4c3", true)) {
+                return fail("OtherPieceLost");
+            }
+
+            // 5. BadTrade
+            BoardState::fromFen("6k1/5ppp/3p4/4n3/8/8/5PPP/4R1K1 w - - 0 1", bs);
+            auto r5 = explainMistake(bs, "e1e5", "g1f1", "d6e5 g1f1 g7g6 f1e2", false, 0, false);
+            if (r5.kind != MistakeReasonKind::BadTrade || r5.replyUci != "d6e5" || r5.line.size() != 4 ||
+                r5.text.find("kale") == std::string::npos || r5.text.find("at") == std::string::npos ||
+                !checkNoBest(r5, "g1f1", true)) {
+                return fail("BadTrade");
+            }
+
+            // 6. Fork
+            BoardState::fromFen("6k1/5ppp/8/8/3n4/8/5PPP/R3K3 w Q - 0 1", bs);
+            auto r6 = explainMistake(bs, "h2h3", "a1a2", "d4c2 e1d1 c2a1 d1c1", false, 0, false);
+            if (r6.kind != MistakeReasonKind::Fork || r6.replyUci != "d4c2" || r6.line.size() != 4 ||
+                r6.text.find("çatal") == std::string::npos || r6.text.find("kale") == std::string::npos ||
+                !checkNoBest(r6, "a1a2", true)) {
+                return fail("Fork");
+            }
+
+            // 7. MissedCapture
+            BoardState::fromFen("6k1/5ppp/8/3n4/8/8/P4PPP/3R2K1 w - - 0 1", bs);
+            auto r7 = explainMistake(bs, "a2a3", "d1d5", "d5f6 g1f1 g7g6 f1e2", false, 0, false);
+            if (r7.kind != MistakeReasonKind::MissedCapture || r7.replyUci != "d5f6" || r7.line.size() != 4 ||
+                r7.text.find("at") == std::string::npos || r7.text.find("kaçırdın") == std::string::npos ||
+                !checkNoBest(r7, "d1d5", true)) {
+                return fail("MissedCapture");
+            }
+
+            // 8. Fallback
+            BoardState::fromFen("r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3", bs);
+            auto r8 = explainMistake(bs, "a2a3", "f1b5", "g8f6 b1c3 f8c5 f1c4", false, 0, false);
+            if (r8.kind != MistakeReasonKind::Fallback || r8.replyUci != "g8f6" || r8.line.size() != 4 ||
+                r8.text.find("Rakibin en iyi cevabı") == std::string::npos || !checkNoBest(r8, "f1b5", true)) {
+                return fail("Fallback");
+            }
+        }
+
+        // 19b. Edge cases: recaptured piece (not a loss), too short line, illegal line, >4 ply cap, black as user
+        {
+            BoardState bs;
+
+            // Taken back one move later, after a check in between -> NOT a material loss either
+            BoardState::fromFen("6k1/5p1p/6p1/3b4/4N3/3B4/P4PPP/1R4K1 w - - 0 1", bs);
+            auto rDelay = explainMistake(bs, "a2a3", "e4c3", "d5e4 b1b8 g8g7 d3e4", false, 0, false);
+            if (rDelay.kind != MistakeReasonKind::Fallback) return fail("piece taken back after a check called lost");
+
+            // Capture that is recaptured -> NOT a material loss
+            BoardState::fromFen("rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2", bs);
+            auto rRecap = explainMistake(bs, "d2d4", "g1f3", "e5d4 d1d4 b8c6 d4a4", false, 0, false);
+            if (rRecap.kind != MistakeReasonKind::Fallback || rRecap.replyUci != "e5d4" || rRecap.line.size() != 4 ||
+                !checkNoBest(rRecap, "g1f3", true)) {
+                return fail("recaptured piece treated as loss");
+            }
+
+            // Too short line (only 1 ply ending in capture) -> Fallback
+            BoardState::fromFen("rnbqkb1r/pppp1ppp/5n2/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 2 3", bs);
+            auto rShort = explainMistake(bs, "d1h5", "b1c3", "f6h5", false, 0, false);
+            if (rShort.kind != MistakeReasonKind::Fallback || rShort.replyUci != "f6h5" || rShort.line.size() != 1) {
+                return fail("too short line did not fall back");
+            }
+
+            // Completely illegal line -> empty line, empty replyUci, Fallback
+            auto rIllAll = explainMistake(bs, "d1h5", "b1c3", "a8a1 e2e4", false, 0, false);
+            if (rIllAll.kind != MistakeReasonKind::Fallback || !rIllAll.replyUci.empty() || !rIllAll.line.empty()) {
+                return fail("illegal line not stopped at first illegal ply");
+            }
+
+            // Legal first ply, illegal second ply -> stops at illegal ply (size 1), Fallback
+            auto rIllMid = explainMistake(bs, "d1h5", "b1c3", "f6h5 a1a8 b8c6", false, 0, false);
+            if (rIllMid.kind != MistakeReasonKind::Fallback || rIllMid.replyUci != "f6h5" || rIllMid.line.size() != 1) {
+                return fail("mid-line illegal move not stopped cleanly");
+            }
+
+            // More than 4 legal plies -> line capped to 4
+            auto rCap = explainMistake(bs, "d1h5", "b1c3", "f6h5 g1f3 b8c6 d2d3 f8c5 f1e2", false, 0, false);
+            if (rCap.kind != MistakeReasonKind::MovedPieceLost || rCap.line.size() != 4) {
+                return fail("line was not capped to 4 plies");
+            }
+
+            // Black as the user: MovedPieceLost + MissedCapture
+            BoardState::fromFen("rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2", bs);
+            auto rBlkLost = explainMistake(bs, "d8h4", "b8c6", "f3h4 d7d6 d2d3 g8f6", false, 0, false);
+            if (rBlkLost.kind != MistakeReasonKind::MovedPieceLost || rBlkLost.replyUci != "f3h4" ||
+                rBlkLost.line.size() != 4 || rBlkLost.text.find("vezir") == std::string::npos ||
+                !checkNoBest(rBlkLost, "b8c6", true)) {
+                return fail("black as user MovedPieceLost");
+            }
+
+            BoardState::fromFen("3r2k1/5ppp/8/3N4/8/8/5PPP/6K1 b - - 0 1", bs);
+            auto rBlkCap = explainMistake(bs, "g8f8", "d8d5", "d5e3 g7g6 g1f1 f8e7", false, 0, false);
+            if (rBlkCap.kind != MistakeReasonKind::MissedCapture || rBlkCap.replyUci != "d5e3" ||
+                rBlkCap.text.find("at") == std::string::npos || !checkNoBest(rBlkCap, "d8d5", true)) {
+                return fail("black as user MissedCapture");
+            }
+        }
+
+        // 19c. Old-format MistakeBook (12 columns, MISTAKE_BOOK_V1) loads cleanly with empty reason
+        //      and late reason from LiveReview updates MistakeBook without resetting level or dueAt.
+        {
+            fs::path tmpDir = fs::temp_directory_path() / "chess_overlay_test_mistake_reason";
+            std::error_code ec;
+            fs::remove_all(tmpDir, ec);
+            fs::create_directories(tmpDir, ec);
+
+            const fs::path v1Path = tmpDir / "old_v1.txt";
+            {
+                std::ofstream out(v1Path, std::ios::binary | std::ios::trunc);
+                out << "MISTAKE_BOOK_V1\n";
+                out << "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1\tg2g4\t8\t25.00\t53.00\t0\t2\t2\t1700086400\t1700000000\t5\te2e4:0.00,d2d4:1.20\n";
+            }
+            {
+                MistakeBook oldBook(v1Path.string());
+                if (oldBook.readFailed() || oldBook.totalCount() != 1) {
+                    return fail("old MISTAKE_BOOK_V1 file did not load");
+                }
+                const auto recs = oldBook.allRecords();
+                if (recs[0].hasReason() || !recs[0].refutationPv.empty() || recs[0].refutationMates ||
+                    recs[0].refutationMateIn != 0 || recs[0].level != 2 || recs[0].dueAt != 1700086400 ||
+                    recs[0].seen != 2 || recs[0].lines.size() != 2) {
+                    return fail("old V1 record fields or empty reason mismatch");
+                }
+            }
+
+            // Late reason via LiveReview + MistakeBook::updateReason preserves level and due date
+            BoardState s0, s1;
+            BoardState::fromFen("rnbqkb1r/pppp1ppp/5n2/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 2 3", s0);
+            s0.afterMove("d1h5", s1);
+            ParsedGame g;
+            recordLivePly(s0, s1, g);
+
+            bool haveAfter = false;
+            const LiveReview::Lookup lateLook = [&](const std::string& f, AnalysisResult& r) {
+                if (StockfishUCI::positionKey(f) == StockfishUCI::positionKey(s0.toFen())) {
+                    PvLine l0, l1;
+                    l0.rank = 1; l0.uciMove = "b1c3"; l0.scoreCp = 30;
+                    l1.rank = 2; l1.uciMove = "d1h5"; l1.scoreCp = -900;
+                    r.lines = {l0, l1};
+                    return true;
+                }
+                if (haveAfter && StockfishUCI::positionKey(f) == StockfishUCI::positionKey(s1.toFen())) {
+                    PvLine l0;
+                    l0.rank = 1; l0.uciMove = "f6h5"; l0.scoreCp = 900;
+                    l0.pv = "f6h5 g1f3 b8c6 d2d3";
+                    r.lines = {l0};
+                    return true;
+                }
+                return false;
+            };
+
+            LiveReview rev;
+            rev.addMove(g.plies[0]);
+            if (!rev.update(lateLook, 'w')) return fail("LiveReview did not grade without afterFen");
+            if (!rev.last().valid || rev.last().cls != MoveClass::Blunder || rev.gradedMoves(true) != 1) {
+                return fail("grading waited for afterFen");
+            }
+            auto mis = rev.takeMistakes();
+            if (mis.size() != 1 || !mis[0].refutationPv.empty()) {
+                return fail("initial mistake sample unexpected");
+            }
+            auto need = rev.missing(lateLook);
+            if (need.size() != 1 || StockfishUCI::positionKey(need[0]) != StockfishUCI::positionKey(s1.toFen())) {
+                return fail("missing() did not request afterFen for pending reason");
+            }
+            if (rev.lastMistake().valid) return fail("lastMistake valid before afterFen arrived");
+
+            const fs::path latePath = tmpDir / "late_reason.txt";
+            const int64_t T = 1700000000;
+            const std::string recKey = StockfishUCI::positionKey(s0.toFen());
+            int64_t expectedDue = 0;
+            {
+                MistakeBook book(latePath.string());
+                if (!book.addMistake(mis[0], T)) return fail("late test addMistake failed");
+                // Advance level to 2 before late reason arrives
+                if (!book.recordSuccess(recKey, T, false)) return fail("recordSuccess 1 failed");
+                const int64_t T1 = T + MistakeBook::kSecondsPerDay;
+                if (!book.recordSuccess(recKey, T1, false)) return fail("recordSuccess 2 failed");
+                expectedDue = T1 + 3 * MistakeBook::kSecondsPerDay;
+
+                // Now afterFen arrives in lookup
+                haveAfter = true;
+                if (!rev.update(lateLook, 'w')) return fail("LiveReview did not resolve late reason");
+                if (!rev.missing(lateLook).empty()) return fail("missing() still asked after resolution");
+                if (!rev.lastMistake().valid || rev.lastMistake().reason.kind != MistakeReasonKind::MovedPieceLost) {
+                    return fail("lastMistake not produced on late arrival");
+                }
+                const uint64_t firstId = rev.lastMistake().id;
+                LiveReview nextGame = rev;
+                nextGame.reset();
+                if (nextGame.lastMistake().valid) return fail("reset kept the old notice");
+                nextGame.addMove(g.plies[0]);
+                nextGame.update(lateLook, 'w');
+                if (!nextGame.lastMistake().valid || nextGame.lastMistake().id == firstId) {
+                    return fail("a new game reused a mistake id");
+                }
+                auto updates = rev.takeReasonUpdates();
+                if (updates.size() != 1) return fail("takeReasonUpdates expected 1 update");
+                if (!book.updateReason(updates[0].key, updates[0].playedUci,
+                                       updates[0].refutationPv, updates[0].refutationMates,
+                                       updates[0].refutationMateIn)) {
+                    return fail("MistakeBook::updateReason failed");
+                }
+            }
+            {
+                MistakeBook reloaded(latePath.string());
+                if (reloaded.readFailed() || reloaded.totalCount() != 1) return fail("reloaded late book failed");
+                const auto recs = reloaded.allRecords();
+                if (!recs[0].hasReason() || recs[0].refutationPv != "f6h5 g1f3 b8c6 d2d3" ||
+                    recs[0].level != 2 || recs[0].dueAt != expectedDue) {
+                    return fail("updateReason reset level/dueAt or lost refutationPv");
+                }
+            }
+
+            fs::remove_all(tmpDir, ec);
+        }
+
+        std::cout << "[PASS] MistakeReason: all 8 kinds, edge cases, black as user, V1 load, late reason\n";
+    }
+
     std::cout << "=== ALL SELF-TESTS PASSED ===\n";
     return 0;
 }
@@ -2641,6 +2923,23 @@ int main(int argc, char** argv) {
                     liveRev = rev;
                     live = stockfish.getResult();
                 }
+                char userSide = mySideOf(localCfg);
+                if (userSide == 0) userSide = localCfg.flipped ? 'b' : 'w';
+                review.update(lookup, userSide);
+                auto newMistakes = review.takeMistakes();
+                if (!newMistakes.empty()) {
+                    const int64_t nowTs = static_cast<int64_t>(std::time(nullptr));
+                    for (const auto& m : newMistakes) {
+                        mistakeBook.addMistake(m, nowTs);
+                    }
+                }
+                auto lateReasons = review.takeReasonUpdates();
+                if (!lateReasons.empty()) {
+                    for (const auto& u : lateReasons) {
+                        mistakeBook.updateReason(u.key, u.playedUci, u.refutationPv, u.refutationMates, u.refutationMateIn);
+                    }
+                }
+
                 if (live.fen != fen || !live.complete) {
                     liveNeedsEngine = true;
                     ahead.clear();
@@ -2665,22 +2964,14 @@ int main(int argc, char** argv) {
                                 --replies;
                             }
                         }
+                    } else if (ahead.empty()) {
+                        for (const auto& need : review.missing(lookup)) ahead.push_back(need);
                     }
                     if (!hasPendingPractice && !ahead.empty() && stockfish.analyzeBackground(ahead.front(), searchTimeMs(localCfg))) {
                         ahead.pop_front();
                     }
                     AnalysisResult theirs;
                     threatUci = (!passed.empty() && lookup(passed, theirs)) ? seriousThreat(live, theirs) : std::string();
-                }
-                char userSide = mySideOf(localCfg);
-                if (userSide == 0) userSide = localCfg.flipped ? 'b' : 'w';
-                review.update(lookup, userSide);
-                auto newMistakes = review.takeMistakes();
-                if (!newMistakes.empty()) {
-                    const int64_t nowTs = static_cast<int64_t>(std::time(nullptr));
-                    for (const auto& m : newMistakes) {
-                        mistakeBook.addMistake(m, nowTs);
-                    }
                 }
             } else {
                 threatUci.clear();
@@ -2729,6 +3020,7 @@ int main(int argc, char** argv) {
                 if (hasBoardState) sharedStatus.sideToMove = boardState.sideToMove;
                 sharedStatus.threatUci = threatUci;
                 sharedStatus.lastVerdict = review.last();
+                sharedStatus.lastMistake = review.lastMistake();
                 for (int c = 0; c < 2; ++c) {
                     sharedStatus.liveAccuracy[c] = review.accuracy(c == 1);
                     sharedStatus.liveGraded[c] = review.gradedMoves(c == 1);

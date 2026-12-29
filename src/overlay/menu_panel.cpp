@@ -129,9 +129,14 @@ void HudRenderer::drawControlPanel(OverlayConfig& cfg, const OverlayStatus& stat
         : ImVec2(std::min(px(kPanelW), disp.x - margin * 2.0f), std::min(px(kPanelH), disp.y - margin * 2.0f));
 
     const bool onPracticeTab = (!compact_ && page_ == kReview && reviewSourceMode_ == 4);
-    if (!onPracticeTab && !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-        practice_.dragActive = false;
-        practice_.dragMoved = false;
+    if (!onPracticeTab) {
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            practice_.dragActive = false;
+            practice_.dragMoved = false;
+        }
+        if (practice_.punishActive || practice_.punishFinished) {
+            stopPracticePunishment(true);
+        }
     }
     const bool lockMove = (onPracticeTab &&
                            (practice_.dragActive || practice_.promoPending || practice_.boardHovered));
@@ -847,6 +852,7 @@ void HudRenderer::drawViewPage(OverlayConfig& cfg, OverlayActions& actions) {
     if (ui::toggleRow("eval", "Avantaj çubuğu", "Tahtanın solunda kimin önde olduğunu gösterir.", &cfg.showEvalBar)) actions.configChanged = true;
     if (ui::toggleRow("threat", "Rakibin tehdidi", "Görmezden gelirsen canını yakacak hamleyi ince kırmızı okla gösterir.", &cfg.showThreat)) actions.configChanged = true;
     if (ui::toggleRow("badge", "Hamle notu", "Oynanan son hamlenin iyi mi hata mı olduğunu karesinde gösterir.", &cfg.showMoveBadge)) actions.configChanged = true;
+    if (ui::toggleRow("mistake_reason", "Neden hata?", "Hata veya büyük hata yaptığında tahtanın yanında kısaca nedenini açıklar.", &cfg.showMistakeReason)) actions.configChanged = true;
     if (ui::toggleRow("antiobs", "Ekran kaydında gizle",
             cfg.antiObs ? "OBS, Discord ve ekran görüntüleri menüyü ve okları göremez."
                         : "Şu anda OBS, Discord ve ekran görüntüleri menüyü ve okları görebilir.", &cfg.antiObs, "F11")) {
@@ -1394,13 +1400,16 @@ void HudRenderer::drawGameResult(const GameReviewResult& rev, float dt, const st
     ImGui::SameLine(0.0f, px(16.0f));
     ImGui::BeginGroup();
     {
-        float detailH = 84.0f;
+        const AnalyzedMove* selAm = (selectedReviewPly_ >= 0 && selectedReviewPly_ < nM)
+            ? &rev.moves[selectedReviewPly_] : nullptr;
+        const bool hasReviewReason = selAm && !selAm->mistakeReason.empty();
+        float detailH = hasReviewReason ? 126.0f : 84.0f;
         ui::beginCard("##detail", 0.0f, detailH);
         ImDrawList* cd = ImGui::GetWindowDrawList();
         ImVec2 p = ImGui::GetCursorScreenPos();
         float cw = ImGui::GetContentRegionAvail().x;
-        if (selectedReviewPly_ >= 0 && selectedReviewPly_ < nM) {
-            const auto& am = rev.moves[selectedReviewPly_];
+        if (selAm) {
+            const auto& am = *selAm;
             ClassVisual cv = classVisual(am.classification);
             drawClassBadge(cd, ImVec2(p.x + px(11.0f), p.y + px(13.0f)), px(11.0f), am.classification);
             ui::drawText(cd, ui::fontDisplay(), 21.0f, ImVec2(p.x + px(32.0f), p.y), ui::kIvory, am.ply.san.c_str());
@@ -1413,6 +1422,11 @@ void HudRenderer::drawGameResult(const GameReviewResult& rev, float dt, const st
                 ui::drawMove(cd, 16.0f, ImVec2(p.x + px(78.0f), p.y + px(34.0f)), ui::kGood, am.bestMoveUci);
             } else {
                 ui::drawText(cd, ui::fontText(), 15.0f, ImVec2(p.x, p.y + px(34.0f)), ui::kGood, "Motor da bunu oynardı");
+            }
+            if (hasReviewReason) {
+                const std::string reasonStr = "Neden hata? " + am.mistakeReason;
+                cd->AddText(ui::fontText(), px(13.5f), ImVec2(p.x, p.y + px(58.0f)),
+                            ui::col(ui::kBoxwood), reasonStr.c_str(), nullptr, cw);
             }
         } else {
             ui::drawText(cd, ui::fontDisplay(), 20.0f, p, ui::kIvory, "Başlangıç");
@@ -1655,11 +1669,78 @@ void drawLabeledMoveRow(const char* label, const std::string& uci, ImU32 moveCol
 
 } // namespace
 
+void HudRenderer::stopPracticePunishment(bool restoreDisplay) {
+    const bool wasShowing = practice_.punishActive || practice_.punishFinished;
+    practice_.punishActive = false;
+    practice_.punishFinished = false;
+    practice_.punishMoves.clear();
+    practice_.punishStates.clear();
+    practice_.punishStep = 0;
+    practice_.punishTimer = 0.0f;
+    practice_.punishFromR = practice_.punishFromC = practice_.punishToR = practice_.punishToC = -1;
+    practice_.punishMovedPiece = '.';
+    if (restoreDisplay && wasShowing && practice_.hasRecord) {
+        practice_.displayState = practice_.settledDisplayState;
+    }
+}
+
+void HudRenderer::startPracticePunishment() {
+    if (!practice_.hasRecord || !practice_.hasReason) return;
+    stopPracticePunishment(false);
+
+    std::vector<std::string> seq;
+    seq.push_back(practice_.record.playedUci);
+    for (const auto& u : practice_.reason.line) {
+        seq.push_back(u);
+    }
+
+    BoardState cur = practice_.beforeState;
+    practice_.punishStates.push_back(cur);
+    for (const auto& u : seq) {
+        BoardState next;
+        if (!cur.afterMove(u, next)) break;
+        practice_.punishMoves.push_back(u);
+        practice_.punishStates.push_back(next);
+        cur = next;
+    }
+
+    if (practice_.punishMoves.empty()) {
+        practice_.punishStates.clear();
+        return;
+    }
+
+    int fr = 0, fc = 0, tr = 0, tc = 0;
+    if (!uciToBoardRC(practice_.punishMoves[0].substr(0, 2), fr, fc) ||
+        !uciToBoardRC(practice_.punishMoves[0].substr(2, 2), tr, tc)) {
+        stopPracticePunishment(false);
+        return;
+    }
+
+    practice_.punishActive = true;
+    practice_.punishFinished = false;
+    practice_.punishStep = 0;
+    practice_.punishTimer = 0.0f;
+    practice_.punishFromR = fr;
+    practice_.punishFromC = fc;
+    practice_.punishToR = tr;
+    practice_.punishToC = tc;
+    practice_.punishMovedPiece = practice_.punishStates[0].board[fr][fc];
+    practice_.displayState = practice_.punishStates[0];
+    practice_.slideBackActive = false;
+    practice_.hlGreen = false;
+    practice_.hlRed = false;
+    practice_.selR = practice_.selC = -1;
+    practice_.dragActive = false;
+    practice_.dragMoved = false;
+}
+
 void HudRenderer::loadPracticeRecord(const MistakeRecord& rec, bool extraMode) {
+    stopPracticePunishment(false);
     practice_.hasRecord = true;
     practice_.record = rec;
     BoardState::fromFen(rec.beforeFen, practice_.beforeState);
     practice_.displayState = practice_.beforeState;
+    practice_.settledDisplayState = practice_.beforeState;
     practice_.phase = PracticePhase::Solving;
     practice_.extraMode = extraMode;
     practice_.usedHint = false;
@@ -1669,6 +1750,22 @@ void HudRenderer::loadPracticeRecord(const MistakeRecord& rec, bool extraMode) {
     practice_.feedback.clear();
     practice_.feedbackCol = 0;
     practice_.solvedWasBest = false;
+
+    practice_.reason = MistakeReason{};
+    practice_.hasReason = false;
+    if (rec.hasReason()) {
+        const std::string bestUci = rec.lines.empty() ? std::string() : rec.lines.front().uci;
+        practice_.reason = explainMistake(
+            practice_.beforeState,
+            rec.playedUci,
+            bestUci,
+            rec.refutationPv,
+            rec.refutationMates,
+            rec.refutationMateIn,
+            rec.bestIsMate
+        );
+        practice_.hasReason = (practice_.reason.kind != MistakeReasonKind::None && !practice_.reason.text.empty());
+    }
 
     practice_.hlFromR = practice_.hlFromC = practice_.hlToR = practice_.hlToC = -1;
     practice_.hlGreen = false;
@@ -1694,6 +1791,7 @@ void HudRenderer::applyPracticeJudgment(const TryJudgment& j, const std::string&
         if (practice_.beforeState.afterMove(uci, after)) {
             practice_.displayState = after;
         }
+        practice_.settledDisplayState = practice_.displayState;
         practice_.hlFromR = fr;
         practice_.hlFromC = fc;
         practice_.hlToR = tr;
@@ -1776,6 +1874,42 @@ void HudRenderer::drawPracticeBoard(float boardPx, float dt, const std::array<vo
         }
     }
 
+    bool punishSliding = false;
+    float punishSlideProgress = 1.0f;
+    if (practice_.punishActive && !practice_.punishMoves.empty()) {
+        constexpr float kPunishStepDuration = 0.9f;
+        practice_.punishTimer += dt;
+        if (practice_.punishTimer >= kPunishStepDuration) {
+            if (practice_.punishStep + 1 < static_cast<int>(practice_.punishMoves.size())) {
+                ++practice_.punishStep;
+                practice_.punishTimer = 0.0f;
+                int fr = 0, fc = 0, tr = 0, tc = 0;
+                const std::string& mv = practice_.punishMoves[practice_.punishStep];
+                if (uciToBoardRC(mv.substr(0, 2), fr, fc) && uciToBoardRC(mv.substr(2, 2), tr, tc)) {
+                    practice_.punishFromR = fr;
+                    practice_.punishFromC = fc;
+                    practice_.punishToR = tr;
+                    practice_.punishToC = tc;
+                    practice_.punishMovedPiece = practice_.punishStates[practice_.punishStep].board[fr][fc];
+                }
+                practice_.displayState = practice_.punishStates[practice_.punishStep];
+            } else {
+                practice_.punishActive = false;
+                practice_.punishFinished = true;
+                practice_.displayState = practice_.punishStates.back();
+            }
+        }
+        if (practice_.punishActive) {
+            punishSlideProgress = std::clamp(practice_.punishTimer * 3.8f, 0.0f, 1.0f);
+            if (punishSlideProgress < 1.0f) {
+                punishSliding = true;
+                practice_.displayState = practice_.punishStates[practice_.punishStep];
+            } else {
+                practice_.displayState = practice_.punishStates[practice_.punishStep + 1];
+            }
+        }
+    }
+
     const bool flipped = (practice_.beforeState.sideToMove == 'b');
     const float sq = boardPx / 8.0f;
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
@@ -1845,7 +1979,15 @@ void HudRenderer::drawPracticeBoard(float boardPx, float dt, const std::array<vo
             const ImVec2 b(a.x + sq, a.y + sq);
             dl->AddRectFilled(a, b, sqCol);
 
-            if (practice_.hlGreen) {
+            if (practice_.punishActive || practice_.punishFinished) {
+                if ((r == practice_.punishFromR && c == practice_.punishFromC) ||
+                    (r == practice_.punishToR && c == practice_.punishToC)) {
+                    const ImU32 pCol = (practice_.punishStep == 0)
+                        ? IM_COL32(244, 125, 110, 145)
+                        : (light ? IM_COL32(246, 246, 118, 165) : IM_COL32(186, 202, 68, 165));
+                    dl->AddRectFilled(a, b, pCol);
+                }
+            } else if (practice_.hlGreen) {
                 if (r == practice_.hlToR && c == practice_.hlToC) {
                     dl->AddRectFilled(a, b, IM_COL32(86, 205, 137, 155));
                 } else if (r == practice_.hlFromR && c == practice_.hlFromC) {
@@ -1894,6 +2036,9 @@ void HudRenderer::drawPracticeBoard(float boardPx, float dt, const std::array<vo
                 r == practice_.slideToR && c == practice_.slideToC) {
                 continue;
             }
+            if (punishSliding && r == practice_.punishFromR && c == practice_.punishFromC) {
+                continue;
+            }
             const char piece = practice_.displayState.board[r][c];
             if (isPiece(piece)) {
                 drawPieceSprite(dl, sqToScreen(r, c), sq, piece, pieceTextures);
@@ -1910,8 +2055,18 @@ void HudRenderer::drawPracticeBoard(float boardPx, float dt, const std::array<vo
         drawPieceSprite(dl, curPos, sq, practice_.slidePiece, pieceTextures);
     }
 
-    // Best-move arrow when answer is shown
-    if (practice_.phase == PracticePhase::AnswerShown && !practice_.record.lines.empty()) {
+    // Sliding piece during "Cezasını göster" punishment line playback
+    if (punishSliding && isPiece(practice_.punishMovedPiece)) {
+        const float ease = 1.0f - std::pow(1.0f - punishSlideProgress, 3.0f);
+        const ImVec2 aFrom = sqToScreen(practice_.punishFromR, practice_.punishFromC);
+        const ImVec2 aTo = sqToScreen(practice_.punishToR, practice_.punishToC);
+        const ImVec2 curPos(aFrom.x + (aTo.x - aFrom.x) * ease, aFrom.y + (aTo.y - aFrom.y) * ease);
+        drawPieceSprite(dl, curPos, sq, practice_.punishMovedPiece, pieceTextures);
+    }
+
+    // Best-move arrow when answer is shown (hidden while showing the punishment line)
+    if (practice_.phase == PracticePhase::AnswerShown && !practice_.punishActive && !practice_.punishFinished &&
+        !practice_.record.lines.empty()) {
         const std::string& bestUci = practice_.record.lines.front().uci;
         int bfr = 0, bfc = 0, btr = 0, btc = 0;
         if (bestUci.size() >= 4 &&
@@ -2166,6 +2321,7 @@ void HudRenderer::drawMistakesPage(const OverlayStatus& status, OverlayActions& 
     }
 
     auto advanceNext = [&]() {
+        stopPracticePunishment(false);
         const std::string prevKey = practice_.record.key;
         practice_.pendingEvalId = 0;
         practice_.confirmDelete = false;
@@ -2243,6 +2399,17 @@ void HudRenderer::drawMistakesPage(const OverlayStatus& status, OverlayActions& 
                 }
                 drawLabeledMoveRow("Maçta oynadığın:", practice_.record.playedUci, ui::kBad);
             }
+
+            if (finished && practice_.hasReason) {
+                ui::gap(6.0f);
+                ui::note(ui::kBoxwood, ("Neden hata? " + practice_.reason.text).c_str());
+                if (!practice_.reason.line.empty()) {
+                    ui::gap(8.0f);
+                    if (ui::button("Cezasını göster##practice_punish", ui::Btn::Normal, contentW())) {
+                        startPracticePunishment();
+                    }
+                }
+            }
             ui::endCard();
         }
 
@@ -2271,6 +2438,7 @@ void HudRenderer::drawMistakesPage(const OverlayStatus& status, OverlayActions& 
                 practice_.hlGreen = false;
                 practice_.hlRed = false;
                 practice_.displayState = practice_.beforeState;
+                practice_.settledDisplayState = practice_.beforeState;
                 practice_.phase = PracticePhase::AnswerShown;
                 practice_.feedback.clear();
                 if (!practice_.extraMode && !practice_.hadWrongTry) {
@@ -2288,6 +2456,7 @@ void HudRenderer::drawMistakesPage(const OverlayStatus& status, OverlayActions& 
         ui::gap(8.0f);
         if (practice_.confirmDelete) {
             if (ui::button("Silmek için tekrar tıkla##practice_del", ui::Btn::Danger, contentW())) {
+                stopPracticePunishment(false);
                 mistakeBook->remove(practice_.record.key);
                 practice_.hasRecord = false;
                 practice_.confirmDelete = false;

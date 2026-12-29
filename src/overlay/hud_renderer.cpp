@@ -201,65 +201,145 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
         }
     }
 
-    // Hint ladder HUD box below the board (or above if there is no room); replaces coach box below stage 3
-    if (status.hint.enabled && status.hint.ready && status.hint.stage < 3 && cfg.showArrows && showForSide) {
-        const char* keyPrompt = (status.hint.stage == 0) ? "F4: ipucu"
+    // Hint ladder HUD box, Coach box, and "Neden hata?" box share one stacked layout below the board
+    // (or above the board when there is no room below) so they never overlap.
+    const bool drawHintBox =
+        status.hint.enabled && status.hint.ready && status.hint.stage < 3 && cfg.showArrows && showForSide;
+    const bool drawCoachBox =
+        !drawHintBox && cfg.coachMode && cfg.showArrows && showForSide && status.coachDecision.active && cfg.coachShowBoardBox;
+
+    bool drawMistakeBox = false;
+    {
+        const LiveMistakeNotice& mn = status.lastMistake;
+        const std::string curKey = status.currentFen.empty() ? std::string() : StockfishUCI::positionKey(status.currentFen);
+        const bool matchesPos = mn.valid && !mn.reason.text.empty() && !status.currentFen.empty() &&
+            (status.currentFen == mn.afterFen ||
+             curKey == StockfishUCI::positionKey(mn.afterFen) ||
+             (!mn.oppReplyAfterFen.empty() &&
+              (status.currentFen == mn.oppReplyAfterFen ||
+               curKey == StockfishUCI::positionKey(mn.oppReplyAfterFen))));
+        if (matchesPos) {
+            const auto now = std::chrono::steady_clock::now();
+            if (mn.id != shownMistakeId_) {
+                shownMistakeId_ = mn.id;
+                mistakeShownAt_ = now;
+            }
+            const float elapsed = std::chrono::duration<float>(now - mistakeShownAt_).count();
+            if (elapsed < 12.0f && cfg.showMistakeReason && cfg.showArrows) {
+                drawMistakeBox = true;
+            }
+        }
+    }
+
+    const float padX = 10.0f * dpiScale;
+    const float padY = 8.0f * dpiScale;
+    const float fontSz = ImGui::GetFontSize();
+    const float lineH = ImGui::GetTextLineHeight();
+    const float maxBoxW = std::clamp(static_cast<float>(r.size), 280.0f * dpiScale, 520.0f * dpiScale);
+    const float boxGap = 6.0f * dpiScale;
+
+    // Measure Hint box
+    const char* hintKeyPrompt = (status.hint.stage == 0) ? "F4: ipucu"
                               : (status.hint.stage == 1) ? "F4: taşı göster"
                                                          : "F4: hamleyi göster";
-        const std::string threat = cfg.coachMode ? status.coachDecision.threatWarning : std::string();
-        const float padX = 10.0f * dpiScale;
-        const float padY = 8.0f * dpiScale;
-        const float fontSz = ImGui::GetFontSize();
-        const float lineH = ImGui::GetTextLineHeight();
-        const float maxBoxW = std::clamp(static_cast<float>(r.size), 280.0f * dpiScale, 520.0f * dpiScale);
-
-        ImVec2 promptSz = ImGui::GetFont()->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, keyPrompt);
-        float boxW = maxBoxW;
-        if (status.hint.stage == 0 && threat.empty()) {
-            boxW = std::min(maxBoxW, std::max(promptSz.x + padX * 2.0f, 120.0f * dpiScale));
+    const std::string hintThreat = cfg.coachMode ? status.coachDecision.threatWarning : std::string();
+    float hintBoxW = 0.0f, hintBoxH = 0.0f, hintWrapW = 0.0f;
+    ImVec2 hintIdeaSz(0.0f, 0.0f), hintThreatSz(0.0f, 0.0f);
+    if (drawHintBox) {
+        ImVec2 promptSz = ImGui::GetFont()->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, hintKeyPrompt);
+        hintBoxW = maxBoxW;
+        if (status.hint.stage == 0 && hintThreat.empty()) {
+            hintBoxW = std::min(maxBoxW, std::max(promptSz.x + padX * 2.0f, 120.0f * dpiScale));
         }
-        const float wrapW = std::max(40.0f * dpiScale, boxW - padX * 2.0f);
-
-        ImVec2 ideaSz(0.0f, 0.0f);
+        hintWrapW = std::max(40.0f * dpiScale, hintBoxW - padX * 2.0f);
         if (status.hint.stage >= 1 && !status.hint.idea.empty()) {
-            ideaSz = ImGui::GetFont()->CalcTextSizeA(fontSz, FLT_MAX, wrapW, status.hint.idea.c_str());
+            hintIdeaSz = ImGui::GetFont()->CalcTextSizeA(fontSz, FLT_MAX, hintWrapW, status.hint.idea.c_str());
         }
-        ImVec2 threatSz(0.0f, 0.0f);
-        if (!threat.empty()) {
-            threatSz = ImGui::GetFont()->CalcTextSizeA(fontSz, FLT_MAX, wrapW, threat.c_str());
+        if (!hintThreat.empty()) {
+            hintThreatSz = ImGui::GetFont()->CalcTextSizeA(fontSz, FLT_MAX, hintWrapW, hintThreat.c_str());
         }
+        hintBoxH = padY * 2.0f + lineH;
+        if (hintIdeaSz.y > 0.0f) hintBoxH += hintIdeaSz.y + 4.0f * dpiScale;
+        if (hintThreatSz.y > 0.0f) hintBoxH += hintThreatSz.y + 4.0f * dpiScale;
+    }
 
-        float boxH = padY * 2.0f + lineH;
-        if (ideaSz.y > 0.0f) boxH += ideaSz.y + 4.0f * dpiScale;
-        if (threatSz.y > 0.0f) boxH += threatSz.y + 4.0f * dpiScale;
+    // Measure Coach box
+    char coachHdrBuf[120]{};
+    float coachBoxW = 0.0f, coachBoxH = 0.0f;
+    ImVec2 coachNoteSz(0.0f, 0.0f);
+    if (drawCoachBox) {
+        const CoachDecision& cd = status.coachDecision;
+        coachBoxW = maxBoxW;
+        std::snprintf(coachHdrBuf, sizeof(coachHdrBuf), "Koç · %d Elo · %%%.0f · %s",
+            cfg.coachTargetElo, cfg.coachPlayerAccuracy, cd.headline.c_str());
+        coachNoteSz = ImGui::GetFont()->CalcTextSizeA(fontSz, coachBoxW - padX * 2.0f, coachBoxW - padX * 2.0f, cd.coachNote.c_str());
+        const float threatH = cd.threatWarning.empty() ? 0.0f : (lineH + 6.0f * dpiScale);
+        coachBoxH = padY * 2.0f + lineH + 4.0f * dpiScale + coachNoteSz.y + threatH;
+    }
 
-        const float dispH = ImGui::GetIO().DisplaySize.y;
-        const float bx = static_cast<float>(r.x);
-        const float by = (r.y + r.size + boxH + 10.0f < dispH)
-            ? (r.y + r.size + 8.0f)
-            : std::max(8.0f, static_cast<float>(r.y) - boxH - 8.0f);
+    // Measure "Neden hata?" box
+    const char* mistakePrefix = "Neden hata? ";
+    float mistakeBoxW = 0.0f, mistakeBoxH = 0.0f, mistakeWrapW = 0.0f, mistakePrefixW = 0.0f;
+    bool mistakeSingleLine = false;
+    ImVec2 mistakeTextSz(0.0f, 0.0f);
+    if (drawMistakeBox) {
+        mistakeBoxW = maxBoxW;
+        mistakeWrapW = std::max(40.0f * dpiScale, mistakeBoxW - padX * 2.0f);
+        mistakePrefixW = ImGui::GetFont()->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, mistakePrefix).x;
+        const ImVec2 singleSz = ImGui::GetFont()->CalcTextSizeA(fontSz, FLT_MAX, 0.0f, status.lastMistake.reason.text.c_str());
+        if (mistakePrefixW + singleSz.x <= mistakeWrapW) {
+            mistakeSingleLine = true;
+            mistakeBoxH = padY * 2.0f + lineH;
+        } else {
+            mistakeSingleLine = false;
+            mistakeTextSz = ImGui::GetFont()->CalcTextSizeA(fontSz, FLT_MAX, mistakeWrapW, status.lastMistake.reason.text.c_str());
+            mistakeBoxH = padY * 2.0f + lineH + 3.0f * dpiScale + mistakeTextSz.y;
+        }
+    }
 
-        const ImVec2 b0(bx, by);
-        const ImVec2 b1(bx + boxW, by + boxH);
-        const ImU32 borderCol = !threat.empty() ? IM_COL32(239, 68, 68, 220)
+    // Compute stacked Y anchor (below board if all active boxes fit, otherwise above board)
+    float totalBoxesH = 0.0f;
+    int activeBoxCount = 0;
+    auto addBoxHeight = [&](float h) {
+        if (h <= 0.0f) return;
+        if (activeBoxCount > 0) totalBoxesH += boxGap;
+        totalBoxesH += h;
+        ++activeBoxCount;
+    };
+    addBoxHeight(hintBoxH);
+    addBoxHeight(coachBoxH);
+    addBoxHeight(mistakeBoxH);
+
+    const float dispH = ImGui::GetIO().DisplaySize.y;
+    const float boxX = static_cast<float>(r.x);
+    float stackY = (r.y + r.size + totalBoxesH + 10.0f < dispH)
+        ? (r.y + r.size + 8.0f)
+        : std::max(8.0f, static_cast<float>(r.y) - totalBoxesH - 8.0f);
+
+    // Draw Hint box
+    if (drawHintBox) {
+        const ImVec2 b0(boxX, stackY);
+        const ImVec2 b1(boxX + hintBoxW, stackY + hintBoxH);
+        const ImU32 borderCol = !hintThreat.empty() ? IM_COL32(239, 68, 68, 220)
                               : (status.hint.stage == 2 ? IM_COL32(222, 172, 95, 210)
                                                         : IM_COL32(34, 211, 102, 180));
         dl->AddRectFilled(b0, b1, IM_COL32(19, 38, 31, 240), 8.0f);
         dl->AddRect(b0, b1, borderCol, 8.0f, 0, 1.8f);
 
-        float curY = by + padY;
-        if (ideaSz.y > 0.0f) {
-            dl->AddText(ImGui::GetFont(), fontSz, ImVec2(bx + padX, curY), IM_COL32(236, 242, 248, 255),
-                status.hint.idea.c_str(), nullptr, wrapW);
-            curY += ideaSz.y + 4.0f * dpiScale;
+        float curY = stackY + padY;
+        if (hintIdeaSz.y > 0.0f) {
+            dl->AddText(ImGui::GetFont(), fontSz, ImVec2(boxX + padX, curY), IM_COL32(236, 242, 248, 255),
+                status.hint.idea.c_str(), nullptr, hintWrapW);
+            curY += hintIdeaSz.y + 4.0f * dpiScale;
         }
-        dl->AddText(ImGui::GetFont(), fontSz, ImVec2(bx + padX, curY),
-            status.hint.stage == 0 ? ui::kIvory : ui::kBoxwood, keyPrompt);
+        dl->AddText(ImGui::GetFont(), fontSz, ImVec2(boxX + padX, curY),
+            status.hint.stage == 0 ? ui::kIvory : ui::kBoxwood, hintKeyPrompt);
         curY += lineH + 4.0f * dpiScale;
-        if (threatSz.y > 0.0f) {
-            dl->AddText(ImGui::GetFont(), fontSz, ImVec2(bx + padX, curY), IM_COL32(252, 105, 110, 255),
-                threat.c_str(), nullptr, wrapW);
+        if (hintThreatSz.y > 0.0f) {
+            dl->AddText(ImGui::GetFont(), fontSz, ImVec2(boxX + padX, curY), IM_COL32(252, 105, 110, 255),
+                hintThreat.c_str(), nullptr, hintWrapW);
         }
+        stackY += hintBoxH + boxGap;
     }
 
     if (cfg.coachMode && cfg.showArrows && showForSide && status.coachDecision.active) {
@@ -328,41 +408,26 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
                 1.0f, (cfg.coachArrowCount >= 2 && !cd.secondUci.empty()) ? 1 : 0);
         }
 
-        if (cfg.coachShowBoardBox) {
-            float boxW = std::clamp(static_cast<float>(r.size), 280.0f * dpiScale, 520.0f * dpiScale);
-            float padX = 10.0f * dpiScale;
-            float padY = 8.0f * dpiScale;
-            char hdrBuf[120];
-            std::snprintf(hdrBuf, sizeof(hdrBuf), "Koç · %d Elo · %%%.0f · %s",
-                cfg.coachTargetElo, cfg.coachPlayerAccuracy, cd.headline.c_str());
-
-            float lineH = ImGui::GetTextLineHeight();
-            ImVec2 noteSz = ImGui::GetFont()->CalcTextSizeA(ImGui::GetFontSize(), boxW - padX * 2, boxW - padX * 2, cd.coachNote.c_str());
-            float threatH = cd.threatWarning.empty() ? 0.0f : (lineH + 6.0f * dpiScale);
-            float boxH = padY * 2 + lineH + 4.0f * dpiScale + noteSz.y + threatH;
-
-            float dispH = ImGui::GetIO().DisplaySize.y;
-            float bx = static_cast<float>(r.x);
-            float by = (r.y + r.size + boxH + 10.0f < dispH) ? (r.y + r.size + 8.0f) : std::max(8.0f, static_cast<float>(r.y) - boxH - 8.0f);
-
-            ImVec2 b0(bx, by);
-            ImVec2 b1(bx + boxW, by + boxH);
-            ImU32 borderCol = !cd.threatWarning.empty() ? IM_COL32(239, 68, 68, 220)
-                            : cd.isTrapTest ? IM_COL32(251, 191, 36, 200)
-                                            : IM_COL32(34, 211, 102, 180);
+        if (drawCoachBox) {
+            const ImVec2 b0(boxX, stackY);
+            const ImVec2 b1(boxX + coachBoxW, stackY + coachBoxH);
+            const ImU32 borderCol = !cd.threatWarning.empty() ? IM_COL32(239, 68, 68, 220)
+                                  : cd.isTrapTest ? IM_COL32(251, 191, 36, 200)
+                                                  : IM_COL32(34, 211, 102, 180);
             dl->AddRectFilled(b0, b1, IM_COL32(19, 38, 31, 240), 8.0f);
             dl->AddRect(b0, b1, borderCol, 8.0f, 0, 1.8f);
 
-            float curY = by + padY;
-            ImU32 hdrCol = cd.isTrapTest ? ui::kBoxwood : ui::kIvory;
-            dl->AddText(ImVec2(bx + padX, curY), hdrCol, hdrBuf);
+            float curY = stackY + padY;
+            const ImU32 hdrCol = cd.isTrapTest ? ui::kBoxwood : ui::kIvory;
+            dl->AddText(ImVec2(boxX + padX, curY), hdrCol, coachHdrBuf);
             curY += lineH + 4.0f * dpiScale;
-            dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(bx + padX, curY), IM_COL32(236, 242, 248, 255),
-                cd.coachNote.c_str(), nullptr, boxW - padX * 2);
-            curY += noteSz.y + 4.0f * dpiScale;
+            dl->AddText(ImGui::GetFont(), fontSz, ImVec2(boxX + padX, curY), IM_COL32(236, 242, 248, 255),
+                cd.coachNote.c_str(), nullptr, coachBoxW - padX * 2.0f);
+            curY += coachNoteSz.y + 4.0f * dpiScale;
             if (!cd.threatWarning.empty()) {
-                dl->AddText(ImVec2(bx + padX, curY), IM_COL32(252, 105, 110, 255), cd.threatWarning.c_str());
+                dl->AddText(ImVec2(boxX + padX, curY), IM_COL32(252, 105, 110, 255), cd.threatWarning.c_str());
             }
+            stackY += coachBoxH + boxGap;
         }
     } else if (cfg.showArrows && showForSide && !status.displayLines.empty() &&
                status.analysis.fen == status.currentFen &&
@@ -423,6 +488,30 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
 
             drawArrow(dl, fromPt, toPt, arrowCol, baseW, headLen, promo, showBadges ? (i + 1) : 0);
         }
+    }
+
+    // Draw "Neden hata?" box in the shared stack
+    if (drawMistakeBox) {
+        const bool isBlunder = (status.lastMistake.cls == MoveClass::Blunder);
+        const ImVec2 b0(boxX, stackY);
+        const ImVec2 b1(boxX + mistakeBoxW, stackY + mistakeBoxH);
+        const ImU32 borderCol = isBlunder ? IM_COL32(239, 68, 68, 220) : IM_COL32(230, 145, 44, 215);
+        const ImU32 titleCol = isBlunder ? IM_COL32(252, 120, 120, 255) : ui::kBoxwood;
+        dl->AddRectFilled(b0, b1, IM_COL32(19, 38, 31, 240), 8.0f);
+        dl->AddRect(b0, b1, borderCol, 8.0f, 0, 1.8f);
+
+        float curY = stackY + padY;
+        if (mistakeSingleLine) {
+            dl->AddText(ImGui::GetFont(), fontSz, ImVec2(boxX + padX, curY), titleCol, mistakePrefix);
+            dl->AddText(ImGui::GetFont(), fontSz, ImVec2(boxX + padX + mistakePrefixW, curY),
+                IM_COL32(236, 242, 248, 255), status.lastMistake.reason.text.c_str());
+        } else {
+            dl->AddText(ImGui::GetFont(), fontSz, ImVec2(boxX + padX, curY), titleCol, "Neden hata?");
+            curY += lineH + 3.0f * dpiScale;
+            dl->AddText(ImGui::GetFont(), fontSz, ImVec2(boxX + padX, curY),
+                IM_COL32(236, 242, 248, 255), status.lastMistake.reason.text.c_str(), nullptr, mistakeWrapW);
+        }
+        stackY += mistakeBoxH + boxGap;
     }
 
     // How good the last move was, on the square it went to

@@ -23,6 +23,9 @@ struct MistakeSample {
     double bestWinPct = 50.0;
     bool bestIsMate = false;
     std::vector<MistakeLine> lines;
+    std::string refutationPv;
+    bool refutationMates = false;
+    int refutationMateIn = 0;
 };
 
 struct MistakeRecord {
@@ -34,12 +37,17 @@ struct MistakeRecord {
     double bestWinPct = 50.0;
     bool bestIsMate = false;
     std::vector<MistakeLine> lines;
+    std::string refutationPv;
+    bool refutationMates = false;
+    int refutationMateIn = 0;
 
     int seen = 1;
     int level = 0;         // 0..4 (4 = learned, not asked again)
     int64_t dueAt = 0;     // Unix timestamp (seconds)
     int64_t lastSeenAt = 0;
     uint64_t orderSeq = 0; // Tie-breaker and requeue ordering among due records
+
+    bool hasReason() const { return !refutationPv.empty() || refutationMates; }
 };
 
 enum class TryVerdict {
@@ -88,6 +96,8 @@ public:
 
     bool readFailed() const;
     bool addMistake(const MistakeSample& sample, int64_t now);
+    bool updateReason(const std::string& key, const std::string& playedUci,
+                      const std::string& refutationPv, bool refutationMates, int refutationMateIn);
     bool recordSuccess(const std::string& key, int64_t now, bool usedHint);
     bool recordFailure(const std::string& key, int64_t now);
     bool remove(const std::string& key);
