@@ -58,6 +58,10 @@ struct OverlayConfig {
     int trapTriggerVk = 4; // VK_MBUTTON
     std::string trapWheelWhite; // Comma separated trap ids, empty = default set
     std::string trapWheelBlack;
+    int trapHoldMs = 180;        // How long the trigger is held before the wheel opens
+    float trapWheelSize = 1.0f;  // 0.7..1.4
+    float trapWheelDim = 0.36f;  // Darkness of the screen behind the wheel, 0..0.8
+    bool trapWheelTags = true;   // Short description under each trap name
 
     std::string activeProfile = "Varsayilan";
 };
@@ -245,7 +249,10 @@ private:
     void drawEnginePage(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions);
     void drawCoachPage(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions);
     void drawViewPage(OverlayConfig& cfg, OverlayActions& actions);
-    void drawTrapEditor(OverlayConfig& cfg, OverlayActions& actions, float dt, const std::array<void*, 12>& pieceTextures);
+    void drawWheelPage(OverlayConfig& cfg, OverlayActions& actions, float dt, const std::array<void*, 12>& pieceTextures);
+    void drawWheelSlices(OverlayConfig& cfg, OverlayActions& actions, const std::array<void*, 12>& pieceTextures);
+    void drawWheelMoves(const OverlayConfig& cfg, float dt, const std::array<void*, 12>& pieceTextures);
+    void drawWheelSettings(OverlayConfig& cfg, OverlayActions& actions);
     void loadTrapPreview(const trap::Trap& t, int line);
     void drawTrapPreviewBoard(float boardPx, const std::array<void*, 12>& pieceTextures);
     void drawVisionPage(const OverlayConfig& cfg, const OverlayStatus& status, const std::array<void*, 12>& pieceTextures);
@@ -319,8 +326,13 @@ private:
 
     // "Tuzak çarkı" editor: wheel contents and a playable preview of one line
     struct TrapEditor {
-        bool open = false;
+        int tab = 0;
         int side = 0; // 0 white, 1 black
+        int slot = 0; // Selected slice
+        std::vector<const trap::Trap*> parked[2]; // Cut off by a smaller wheel, back first when it grows
+        int speed = 1;
+        int scrolledStep = -1;
+        std::vector<std::string> story; // One sentence per move
         const trap::Trap* shown = nullptr;
         int line = 0;
         int step = 0;       // Moves already played on the preview board

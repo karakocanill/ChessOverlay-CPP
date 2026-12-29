@@ -76,6 +76,10 @@ bool ConfigManager::saveToFile(const std::string& path, const OverlayConfig& cfg
     out << "trapWheel=" << (cfg.trapWheel ? 1 : 0) << "\n";
     out << "trapWheelWhite=" << cfg.trapWheelWhite << "\n";
     out << "trapWheelBlack=" << cfg.trapWheelBlack << "\n";
+    out << "trapHoldMs=" << cfg.trapHoldMs << "\n";
+    out << "trapWheelSize=" << cfg.trapWheelSize << "\n";
+    out << "trapWheelDim=" << cfg.trapWheelDim << "\n";
+    out << "trapWheelTags=" << (cfg.trapWheelTags ? 1 : 0) << "\n";
     out << "trapTriggerVk=" << cfg.trapTriggerVk << "\n";
     out << "activeProfile=" << cfg.activeProfile << "\n";
     return out.good();
@@ -117,6 +121,10 @@ bool ConfigManager::loadFromFile(const std::string& path, OverlayConfig& cfg) co
             else if (key == "trapWheel") cfg.trapWheel = (std::stoi(val) != 0);
             else if (key == "trapWheelWhite") cfg.trapWheelWhite = trap::wheelIds(trap::wheelTraps(val, 'w'));
             else if (key == "trapWheelBlack") cfg.trapWheelBlack = trap::wheelIds(trap::wheelTraps(val, 'b'));
+            else if (key == "trapHoldMs") cfg.trapHoldMs = std::clamp(std::stoi(val), 100, 600);
+            else if (key == "trapWheelSize") cfg.trapWheelSize = std::clamp(std::stof(val), 0.7f, 1.4f);
+            else if (key == "trapWheelDim") cfg.trapWheelDim = std::clamp(std::stof(val), 0.0f, 0.8f);
+            else if (key == "trapWheelTags") cfg.trapWheelTags = (std::stoi(val) != 0);
             else if (key == "trapTriggerVk") cfg.trapTriggerVk = input::sanitizeTriggerVk(std::stoi(val));
             else if (key == "activeProfile" && !val.empty()) cfg.activeProfile = val;
         } catch (...) {

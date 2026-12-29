@@ -208,13 +208,14 @@ TrapWheelOutput TrapWheel::updateAndDraw(
     const trap::TrapSession& session,
     HWND overlayHwnd,
     float dpiScale,
-    const std::array<void*, 12>& pieceTextures
+    const std::array<void*, 12>& pieceTextures,
+    const TrapWheelLook& look
 ) {
     TrapWheelOutput out;
     ImGuiIO& io = ImGui::GetIO();
     const float dt = std::clamp(io.DeltaTime, 0.001f, 0.1f);
     const ImVec2 disp = io.DisplaySize;
-    const float outerR = std::min(290.0f * dpiScale, disp.y * 0.42f);
+    const float outerR = std::min(290.0f * dpiScale * look.size, disp.y * 0.42f);
     const float deadZone = outerR * (96.0f / 290.0f);
 
     const int count = std::min(static_cast<int>(traps.size()), trap::kMaxWheelSlices);
@@ -318,7 +319,7 @@ TrapWheelOutput TrapWheel::updateAndDraw(
     ImDrawList* dl = ImGui::GetForegroundDrawList();
 
     // Light screen dim
-    dl->AddRectFilled(ImVec2(0.0f, 0.0f), disp, IM_COL32(6, 12, 9, static_cast<int>(92.0f * alpha)));
+    dl->AddRectFilled(ImVec2(0.0f, 0.0f), disp, IM_COL32(6, 12, 9, static_cast<int>(255.0f * look.dim * alpha)));
 
     // Soft wheel shadow
     for (int s = 1; s <= 6; ++s) {
@@ -377,7 +378,7 @@ TrapWheelOutput TrapWheel::updateAndDraw(
         const float maxTextW = std::max(54.0f * dpiScale, (contentR - 18.0f * dpiScale) * (count > 6 ? 0.64f : 0.78f));
 
         const auto nameLines = wrapLines(fSemi, namePx, t->name, maxTextW, 2);
-        const auto tagLines = wrapLines(fText, tagPx, t->tagline, maxTextW, 2);
+        const auto tagLines = look.tags ? wrapLines(fText, tagPx, t->tagline, maxTextW, 2) : decltype(nameLines){};
 
         const float nameH = static_cast<float>(nameLines.size()) * (namePx * 1.15f);
         const float tagH = static_cast<float>(tagLines.size()) * (tagPx * 1.15f);

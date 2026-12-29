@@ -21,6 +21,12 @@ int pickSlice(float dx, float dy, int count, float deadZone);
 void drawWheelPreview(ImDrawList* dl, ImVec2 center, float radius, const std::vector<const trap::Trap*>& traps,
                       const std::string& selectedId, int hovered, const std::array<void*, 12>& pieceTextures);
 
+struct TrapWheelLook {
+    float size = 1.0f;
+    float dim = 0.36f;
+    bool tags = true;
+};
+
 struct TrapWheelOutput {
     bool open = false;          // True while the wheel is actively open (overlay should capture clicks)
     bool visible = false;       // True while open or playing close animation
@@ -44,7 +50,8 @@ public:
         const trap::TrapSession& session,
         HWND overlayHwnd,
         float dpiScale,
-        const std::array<void*, 12>& pieceTextures
+        const std::array<void*, 12>& pieceTextures,
+        const TrapWheelLook& look = {}
     );
 
     void forceClose();

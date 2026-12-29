@@ -24,7 +24,7 @@ struct HoldActions {
 // Pure state machine for mouse hold-vs-click-vs-drag disambiguation (covered by self-test).
 class HoldGesture {
 public:
-    static constexpr uint64_t kHoldMs = 180;
+    static constexpr uint64_t kHoldMs = 180; // Default
     static constexpr int kDragPx = 12;
 
     enum class State {
@@ -42,6 +42,7 @@ public:
     HoldActions onUp(uint64_t nowMs);
     HoldActions onDisarm();
 
+    void setHoldMs(uint64_t ms) { holdMs_ = ms; }
     State state() const { return state_; }
     bool isOpen() const { return state_ == State::Active; }
 
@@ -50,6 +51,7 @@ private:
     int downX_ = 0;
     int downY_ = 0;
     uint64_t downMs_ = 0;
+    uint64_t holdMs_ = kHoldMs;
 };
 
 bool isMouseTriggerVk(int vk);
@@ -67,6 +69,7 @@ public:
 
     void configure(bool enabled, int triggerVk);
     void setArmed(bool armed);
+    void setHoldMs(int ms) { holdMs_.store(static_cast<uint64_t>(ms), std::memory_order_release); }
     void shutdown();
 
     // Polls current held state (for keyboard triggers, checks GetAsyncKeyState;
@@ -91,6 +94,7 @@ private:
     std::atomic<int> triggerVk_{0x04};
     std::atomic<int> activeHookVk_{0x04};
     std::atomic<bool> armed_{false};
+    std::atomic<uint64_t> holdMs_{HoldGesture::kHoldMs};
     std::atomic<bool> mouseOpen_{false};
     std::atomic<bool> cancelRequested_{false};
     std::atomic<uint32_t> hookThreadId_{0};

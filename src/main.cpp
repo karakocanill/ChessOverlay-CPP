@@ -5,6 +5,7 @@
 #include "analysis/live_review.h"
 #include "analysis/mistake_book.h"
 #include "analysis/mistake_reason.h"
+#include "analysis/move_story.h"
 #include "analysis/move_stabilizer.h"
 #include "analysis/player_analyzer.h"
 #include "analysis/trap_book.h"
@@ -2277,6 +2278,19 @@ int runSelfTest() {
             }
         }
 
+        // 20b3. Every move of every line has its sentence, and lines that end in mate say so
+        for (const auto& t : trap::allTraps()) {
+            for (const auto& line : t.lines) {
+                if (tellLine(BoardState::startingPosition(), line, t.side).size() != line.size()) return fail("move story is incomplete");
+            }
+        }
+        {
+            const auto story = tellLine(BoardState::startingPosition(), {"e2e4", "e7e5", "d1h5", "b8c6", "f1c4", "g8f6", "h5f7"}, 'w');
+            if (story.back() != "Vezirinle f7'deki piyonu alırsın. Şah mat!" || story[4].find("f7'de mat tehdidin var") == std::string::npos) {
+                return fail("move story wording");
+            }
+        }
+
         // 20c. HoldGesture: short click replayed, drag replayed, hold opens, disarm while held
         {
             // Short click (< 180 ms)
@@ -2303,6 +2317,12 @@ int runSelfTest() {
             if (!a.opened || !g3.isOpen()) return fail("HoldGesture did not open at 180 ms");
             a = g3.onUp(3500);
             if (!a.swallow || !a.closed || g3.isOpen()) return fail("HoldGesture hold up did not close+swallow");
+
+            // A longer hold time set in the menu
+            input::HoldGesture g6;
+            g6.setHoldMs(400);
+            g6.onDown(100, 100, 3000, true);
+            if (g6.onTick(3399).opened || !g6.onTick(3400).opened) return fail("HoldGesture ignored the chosen hold time");
 
             // Disarm while Pending replays down and passes through up
             input::HoldGesture g4;
@@ -2361,9 +2381,14 @@ int runSelfTest() {
             c1.trapWheel = false;
             c1.trapTriggerVk = VK_XBUTTON1;
             c1.trapWheelBlack = "mortimer,stafford_gambiti,from_gambiti";
+            c1.trapHoldMs = 300;
+            c1.trapWheelSize = 1.25f;
+            c1.trapWheelDim = 0.1f;
+            c1.trapWheelTags = false;
             if (!cm.saveLastConfig(c1)) return fail("trap config save failed");
             OverlayConfig c2;
-            if (!cm.loadLastConfig(c2) || c2.trapWheelBlack != c1.trapWheelBlack || c2.trapWheel || c2.trapTriggerVk != VK_XBUTTON1) {
+            if (!cm.loadLastConfig(c2) || c2.trapWheelBlack != c1.trapWheelBlack || c2.trapWheel || c2.trapTriggerVk != VK_XBUTTON1 ||
+                c2.trapHoldMs != 300 || std::abs(c2.trapWheelSize - 1.25f) > 0.001f || std::abs(c2.trapWheelDim - 0.1f) > 0.001f || c2.trapWheelTags) {
                 return fail("trap config round-trip failed");
             }
 
@@ -3567,12 +3592,14 @@ int main(int argc, char** argv) {
         const bool canOpenTrapWheel =
             frameCfg.trapWheel && ((frameStatus.boardLocked && frameStatus.boardVisible) || trapWheel.isOpen()) &&
             !frameCfg.selectingRegion && !ImGui::GetIO().WantTextInput && !trapKeyCaptureActive;
+        holdTrigger.setHoldMs(frameCfg.trapHoldMs);
         holdTrigger.setArmed(canOpenTrapWheel);
         const bool triggerHeld = holdTrigger.isHeld();
         const overlay::TrapWheelOutput wheelOut = trapWheel.updateAndDraw(
             triggerHeld, canOpenTrapWheel,
             trap::wheelTraps(trapUserSide == 'b' ? frameCfg.trapWheelBlack : frameCfg.trapWheelWhite, trapUserSide), trapSession,
-            overlay.hwnd(), overlay.dpiScale(), overlay.pieceTextures()
+            overlay.hwnd(), overlay.dpiScale(), overlay.pieceTextures(),
+            {frameCfg.trapWheelSize, frameCfg.trapWheelDim, frameCfg.trapWheelTags}
         );
         if (wheelOut.cancelled) {
             holdTrigger.cancelCurrentHold();

@@ -78,7 +78,7 @@ HoldActions HoldGesture::onMove(int x, int y, uint64_t nowMs) {
     HoldActions act;
     if (state_ != State::Pending) return act;
 
-    if (nowMs >= downMs_ && (nowMs - downMs_) >= kHoldMs) {
+    if (nowMs >= downMs_ && (nowMs - downMs_) >= holdMs_) {
         state_ = State::Active;
         act.opened = true;
         return act;
@@ -95,7 +95,7 @@ HoldActions HoldGesture::onMove(int x, int y, uint64_t nowMs) {
 
 HoldActions HoldGesture::onTick(uint64_t nowMs) {
     HoldActions act;
-    if (state_ == State::Pending && nowMs >= downMs_ && (nowMs - downMs_) >= kHoldMs) {
+    if (state_ == State::Pending && nowMs >= downMs_ && (nowMs - downMs_) >= holdMs_) {
         state_ = State::Active;
         act.opened = true;
     }
@@ -108,7 +108,7 @@ HoldActions HoldGesture::onUp(uint64_t nowMs) {
         case State::Pending:
             state_ = State::Idle;
             act.swallow = true;
-            if (nowMs < downMs_ || (nowMs - downMs_) < kHoldMs) {
+            if (nowMs < downMs_ || (nowMs - downMs_) < holdMs_) {
                 act.replayClick = true;
             }
             return act;
@@ -303,7 +303,7 @@ bool HoldTrigger::isHeld() {
         if (keyDownMs_ == 0) keyDownMs_ = nowMs;
         const bool ldown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
         // A short tap keeps its normal meaning, like the mouse button
-        if (armed_.load(std::memory_order_acquire) && !ldown && nowMs - keyDownMs_ >= HoldGesture::kHoldMs) {
+        if (armed_.load(std::memory_order_acquire) && !ldown && nowMs - keyDownMs_ >= holdMs_.load(std::memory_order_acquire)) {
             keyOpen_ = true;
         }
     } else if (!armed_.load(std::memory_order_acquire)) {
@@ -499,6 +499,7 @@ LRESULT CALLBACK HoldTrigger::mouseHookProc(int nCode, WPARAM wParam, LPARAM lPa
     if (isDown) {
         const bool ldown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
         const bool canArm = self->armed_.load(std::memory_order_acquire) && !ldown;
+        self->gesture_.setHoldMs(self->holdMs_.load(std::memory_order_acquire));
         const HoldActions act = self->gesture_.onDown(info->pt.x, info->pt.y, nowMs, canArm);
         if (act.swallow) {
             PostThreadMessageW(GetCurrentThreadId(), kMsgWake, 0, 0); // Starts the hold timer
