@@ -36,6 +36,8 @@ set(APP_SOURCES
     "src/analysis/mistake_reason.cpp"
     "src/analysis/move_stabilizer.cpp"
     "src/analysis/player_analyzer.cpp"
+    "src/analysis/trap_book.cpp"
+    "src/input/hold_trigger.cpp"
     "src/vision/board_detector.cpp"
     "src/vision/piece_recognizer.cpp"
     "src/overlay/dx11_overlay.cpp"
@@ -43,6 +45,7 @@ set(APP_SOURCES
     "src/overlay/hud_renderer.cpp"
     "src/overlay/hud_shared.cpp"
     "src/overlay/menu_panel.cpp"
+    "src/overlay/trap_wheel.cpp"
     "src/overlay/ui_kit.cpp"
 )
 

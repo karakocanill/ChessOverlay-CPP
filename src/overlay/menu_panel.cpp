@@ -1,4 +1,5 @@
 // The F9 menu: a chess file as navigation (one square and piece per page) and eight pages.
+#include "input/hold_trigger.h"
 #include "overlay/hud_renderer.h"
 #include "overlay/hud_shared.h"
 #include "overlay/ui_kit.h"
@@ -141,6 +142,11 @@ void HudRenderer::drawControlPanel(OverlayConfig& cfg, const OverlayStatus& stat
     const bool lockMove = (onPracticeTab &&
                            (practice_.dragActive || practice_.promoPending || practice_.boardHovered));
     practice_.boardHovered = false;
+
+    if (page_ != kView) {
+        capturingTrapKey_ = false;
+        trapKeyError_.clear();
+    }
 
     ImGui::SetNextWindowPos(ImVec2(px(24.0f), px(24.0f)), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(size, ImGuiCond_Always);
@@ -571,6 +577,39 @@ void HudRenderer::drawMoveRows(const OverlayConfig& cfg, const OverlayStatus& st
 void HudRenderer::drawLivePage(OverlayConfig& cfg, const OverlayStatus& status, OverlayActions& actions, const std::array<void*, 12>& pieceTextures) {
     drawLiveHero(cfg, status, actions, pieceTextures);
 
+    if (status.trap.active) {
+        ui::gap(12.0f);
+        ui::beginCard("##live_trap");
+        const char* statusTxt = "Hazır";
+        ImU32 statusCol = ui::kBoxwood;
+        if (status.trap.status == trap::TrapStatus::Following) {
+            statusTxt = "Takipte";
+            statusCol = ui::kBoxwood;
+        } else if (status.trap.status == trap::TrapStatus::Completed) {
+            statusTxt = "Tamamlandı";
+            statusCol = ui::kGood;
+        } else if (status.trap.status == trap::TrapStatus::Broken) {
+            statusTxt = "Bozuldu";
+            statusCol = ui::kBad;
+        }
+        char tbuf[128];
+        if (status.trap.total > 0 &&
+            (status.trap.status == trap::TrapStatus::Armed || status.trap.status == trap::TrapStatus::Following)) {
+            std::snprintf(tbuf, sizeof(tbuf), "%s · %d/%d", statusTxt, status.trap.step, status.trap.total);
+        } else {
+            std::snprintf(tbuf, sizeof(tbuf), "%s", statusTxt);
+        }
+        ui::labelValue(("Tuzak: " + status.trap.name).c_str(), tbuf, statusCol);
+        if (!status.trap.message.empty()) {
+            ui::hint(status.trap.message.c_str());
+        }
+        ui::gap(8.0f);
+        if (ui::button("Tuzağı bırak##live_trap_clear", ui::Btn::Quiet, 0.0f, nullptr, 30.0f)) {
+            actions.clearTrapRequested = true;
+        }
+        ui::endCard();
+    }
+
     if (!status.fenValid && !status.fenError.empty()) {
         ui::gap(10.0f);
         ui::note(ui::kBoxwood, status.fenError.c_str());
@@ -853,6 +892,60 @@ void HudRenderer::drawViewPage(OverlayConfig& cfg, OverlayActions& actions) {
     if (ui::toggleRow("threat", "Rakibin tehdidi", "Görmezden gelirsen canını yakacak hamleyi ince kırmızı okla gösterir.", &cfg.showThreat)) actions.configChanged = true;
     if (ui::toggleRow("badge", "Hamle notu", "Oynanan son hamlenin iyi mi hata mı olduğunu karesinde gösterir.", &cfg.showMoveBadge)) actions.configChanged = true;
     if (ui::toggleRow("mistake_reason", "Neden hata?", "Hata veya büyük hata yaptığında tahtanın yanında kısaca nedenini açıklar.", &cfg.showMistakeReason)) actions.configChanged = true;
+    if (ui::toggleRow("trap_wheel", "Tuzak çarkı", "Tuşu basılı tutarak açılış tuzaklarını seçebileceğin çarkı açar.", &cfg.trapWheel)) {
+        if (!cfg.trapWheel) {
+            capturingTrapKey_ = false;
+            trapKeyError_.clear();
+        }
+        actions.configChanged = true;
+    }
+    if (cfg.trapWheel) {
+        ui::gap(8.0f);
+        const std::string keyName = input::triggerVkName(cfg.trapTriggerVk);
+        ui::labelValue("Çark tuşu", capturingTrapKey_ ? "Tuş bekleniyor..." : keyName.c_str(),
+            capturingTrapKey_ ? ui::kBoxwood : ui::kIvory);
+        if (ui::button(capturingTrapKey_ ? "İptal##trap_key" : "Değiştir##trap_key", ui::Btn::Normal, 110.0f, nullptr, 30.0f)) {
+            capturingTrapKey_ = !capturingTrapKey_;
+            trapKeyError_.clear();
+            if (capturingTrapKey_) {
+                for (int vk = 1; vk < 255; ++vk) {
+                    prevCaptureKeys_[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0;
+                }
+            }
+        }
+        if (capturingTrapKey_) {
+            actions.trapCapturingKey = true;
+            actions.suppressEnterHotkey = true;
+            ui::gap(6.0f);
+            ui::hint("Yeni tuşa veya orta/yan fare tuşuna bas (vazgeçmek için Esc).");
+            for (int vk = 1; vk < 255; ++vk) {
+                const bool down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+                const bool edge = down && !prevCaptureKeys_[vk];
+                prevCaptureKeys_[vk] = down;
+                if (!edge) continue;
+                if (vk == VK_ESCAPE) {
+                    capturingTrapKey_ = false;
+                    trapKeyError_.clear();
+                    break;
+                }
+                if (input::isAllowedTriggerVk(vk)) {
+                    cfg.trapTriggerVk = vk;
+                    capturingTrapKey_ = false;
+                    trapKeyError_.clear();
+                    actions.configChanged = true;
+                    break;
+                }
+                if (vk != VK_LBUTTON) {
+                    trapKeyError_ = "Bu tuş kullanılamaz. Orta/yan fare tuşu veya boşta bir tuş seç.";
+                }
+            }
+        }
+        if (!trapKeyError_.empty()) {
+            ui::gap(4.0f);
+            ui::note(ui::kBoxwood, trapKeyError_.c_str());
+        }
+        ui::gap(10.0f);
+    }
     if (ui::toggleRow("antiobs", "Ekran kaydında gizle",
             cfg.antiObs ? "OBS, Discord ve ekran görüntüleri menüyü ve okları göremez."
                         : "Şu anda OBS, Discord ve ekran görüntüleri menüyü ve okları görebilir.", &cfg.antiObs, "F11")) {

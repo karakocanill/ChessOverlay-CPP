@@ -135,6 +135,7 @@ Because studying your games shouldn't require paying for a monthly review counte
   1. **Automatic Live Bot Match Recorder:** While the board is locked during a bot match, every ply you play is recorded in memory (`liveRecordedPlies`). Hit one button when the game ends to run full Stockfish review.
   2. **One-Click Clipboard PGN:** Click *Share → Copy PGN* on Chess.com, then click *Analyze Clipboard*.
 - **Mistake Practice (`Hatalarım`) & "Neden hata?":** Mistakes and blunders you make during live games are automatically collected into `configs/hata_tekrari.txt` (up to 200 positions) and scheduled with spaced repetition. Right after a Mistake or Blunder during a game, a short Turkish **"Neden hata?"** box explains how the opponent punishes it (without revealing the best move), and solved/revealed positions under *Analiz → Hatalarım* show the same explanation with a **"Cezasını göster"** replay of the refutation line. Solve them on an interactive practice board with click/drag moves, hints, and on-demand Stockfish checks for alternative replies.
+- **Opening Trap Wheel (*Tuzak Çarkı*):** Hold the middle mouse button (or a custom side mouse button / key) while a board is visible to open a radial menu of 6 opening traps for your side (White: Çoban Matı, Kızarmış Ciğer, Légal Matı, Danimarka/Viyana/Tennison Gambiti; Black: Stafford/Englund/Budapeşte Gambiti, Blackburne/Olta/Lasker Tuzağı). Follow the golden trap arrow step by step; if either side leaves the line or the trap completes, normal engine suggestions take over immediately and deliberate trap moves are excluded from mistake recording.
 - **Career & Consistency Analyzer (`PlayerAnalyzer`):** Queries your last `10 / 20 / 50 / 100 / Full Career` games on Chess.com, downloads your profile avatar, summarizes opening repertoire, average accuracy, #1 engine match rate, error rate, and statistical consistency variance. *(Explicitly labeled as a statistical estimate — never an official Chess.com verdict.)*
 
 ---
@@ -231,6 +232,7 @@ ChessOverlay-CPP/
 | **`F7`** | Toggle board arrows on / off |
 | **`F8`** | Restart Stockfish engine and re-analyze current position |
 | **`F11`** | Toggle **Anti-OBS** capture exclusion (`WDA_EXCLUDEFROMCAPTURE`) |
+| **`Middle Mouse` (hold)** | Open the **Opening Trap Wheel** *(configurable in Görünüm)* |
 | **`F10`** | Quit application completely |
 
 ---

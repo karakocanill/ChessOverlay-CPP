@@ -1,4 +1,5 @@
 #include "config/config_manager.h"
+#include "input/hold_trigger.h"
 
 #include <algorithm>
 #include <cctype>
@@ -72,6 +73,8 @@ bool ConfigManager::saveToFile(const std::string& path, const OverlayConfig& cfg
     out << "coachPlayerAccuracy=" << cfg.coachPlayerAccuracy << "\n";
     out << "coachArrowCount=" << cfg.coachArrowCount << "\n";
     out << "coachUsername=" << cfg.coachUsername << "\n";
+    out << "trapWheel=" << (cfg.trapWheel ? 1 : 0) << "\n";
+    out << "trapTriggerVk=" << cfg.trapTriggerVk << "\n";
     out << "activeProfile=" << cfg.activeProfile << "\n";
     return out.good();
 }
@@ -109,6 +112,8 @@ bool ConfigManager::loadFromFile(const std::string& path, OverlayConfig& cfg) co
             else if (key == "coachPlayerAccuracy") cfg.coachPlayerAccuracy = std::clamp(std::stod(val), 35.0, 98.0);
             else if (key == "coachArrowCount") cfg.coachArrowCount = std::clamp(std::stoi(val), 1, 3);
             else if (key == "coachUsername") cfg.coachUsername = val;
+            else if (key == "trapWheel") cfg.trapWheel = (std::stoi(val) != 0);
+            else if (key == "trapTriggerVk") cfg.trapTriggerVk = input::sanitizeTriggerVk(std::stoi(val));
             else if (key == "activeProfile" && !val.empty()) cfg.activeProfile = val;
         } catch (...) {
             // Ignore malformed individual line

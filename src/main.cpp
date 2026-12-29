@@ -7,13 +7,16 @@
 #include "analysis/mistake_reason.h"
 #include "analysis/move_stabilizer.h"
 #include "analysis/player_analyzer.h"
+#include "analysis/trap_book.h"
 #include "capture/screen_capture.h"
 #include "chess/board_state.h"
 #include "chess/pgn_parser.h"
 #include "config/config_manager.h"
 #include "engine/stockfish_uci.h"
+#include "input/hold_trigger.h"
 #include "overlay/dx11_overlay.h"
 #include "overlay/hud_renderer.h"
+#include "overlay/trap_wheel.h"
 #include "vision/board_detector.h"
 #include "vision/piece_recognizer.h"
 
@@ -2093,6 +2096,297 @@ int runSelfTest() {
         std::cout << "[PASS] MistakeReason: all 8 kinds, edge cases, black as user, V1 load, late reason\n";
     }
 
+    // 20. Trap Wheel: book validation, mate verification, TrapSession, HoldGesture, pickSlice, config
+    {
+        auto fail = [](const char* what) { std::cerr << "[FAIL] TrapWheel: " << what << "\n"; return 1; };
+
+        // 20a. Book legality, no conflicts, 6 per side, user's side right, mate lines really mate
+        std::string bookErr;
+        if (!trap::validateBook(bookErr)) {
+            std::cerr << "[FAIL] TrapWheel book validation: " << bookErr << "\n";
+            return 1;
+        }
+        const auto whiteTraps = trap::trapsFor('w');
+        const auto blackTraps = trap::trapsFor('b');
+        if (whiteTraps.size() != 6 || blackTraps.size() != 6) return fail("expected 6 traps per side");
+
+        auto isCheckmatePos = [](const BoardState& bs) -> bool {
+            const char kingCh = (bs.sideToMove == 'w') ? 'K' : 'k';
+            const char oppCol = (bs.sideToMove == 'w') ? 'b' : 'w';
+            int kr = -1, kc = -1;
+            for (int r = 0; r < 8; ++r) {
+                for (int c = 0; c < 8; ++c) {
+                    if (bs.board[r][c] == kingCh) { kr = r; kc = c; }
+                }
+            }
+            if (kr < 0 || !bs.isSquareAttacked(kr, kc, oppCol)) return false;
+            for (int r = 0; r < 8; ++r) {
+                for (int c = 0; c < 8; ++c) {
+                    const char p = bs.board[r][c];
+                    const bool own = (bs.sideToMove == 'w') ? (p >= 'A' && p <= 'Z') : (p >= 'a' && p <= 'z');
+                    if (own && !legalTargetsFrom(bs, r, c).empty()) return false;
+                }
+            }
+            return true;
+        };
+
+        int mateLineCount = 0;
+        for (const auto& t : trap::allTraps()) {
+            for (const auto& line : t.lines) {
+                BoardState st = BoardState::startingPosition();
+                char lastMover = 0;
+                for (const auto& uci : line) {
+                    lastMover = st.sideToMove;
+                    BoardState next;
+                    if (!st.afterMove(uci, next)) return fail("illegal move in trap line");
+                    st = next;
+                }
+                if (lastMover != t.side) return fail("trap line does not end with user's move");
+                if (isCheckmatePos(st)) ++mateLineCount;
+            }
+        }
+        // Verify known mate lines really checkmate
+        auto checkMateLine = [&](const char* id, size_t lineIdx) -> bool {
+            const trap::Trap* t = trap::find(id);
+            if (!t || lineIdx >= t->lines.size()) return false;
+            BoardState st = BoardState::startingPosition();
+            for (const auto& uci : t->lines[lineIdx]) {
+                BoardState next;
+                if (!st.afterMove(uci, next)) return false;
+                st = next;
+            }
+            return isCheckmatePos(st);
+        };
+        if (!checkMateLine("coban_mati", 0) || !checkMateLine("kizarmis_ciger", 0) ||
+            !checkMateLine("legal_mati", 0) || !checkMateLine("danimarka_gambiti", 3) ||
+            !checkMateLine("stafford_gambiti", 0) || !checkMateLine("blackburne_tuzagi", 0) ||
+            !checkMateLine("olta_tuzagi", 0) || !checkMateLine("englund_gambiti", 0) ||
+            !checkMateLine("budapeste_gambiti", 0) || mateLineCount < 20) {
+            return fail("mate line did not checkmate");
+        }
+
+        // 20b. TrapSession state machine
+        {
+            trap::TrapSession sess;
+            const BoardState s0 = BoardState::startingPosition();
+            BoardState s1, s2, s3, s4, s5, s6, s7, devOpp, devUser;
+            s0.afterMove("e2e4", s1);
+            s1.afterMove("e7e5", s2);
+            s2.afterMove("d1h5", s3);
+            s3.afterMove("b8c6", s4);
+            s4.afterMove("f1c4", s5);
+            s5.afterMove("g8f6", s6);
+            s6.afterMove("h5f7", s7);
+            s1.afterMove("c7c5", devOpp); // Opponent deviates (Sicilian)
+            s2.afterMove("g1f3", devUser); // User deviates from Scholar's Mate
+
+            // Armed before board read, then at startpos
+            sess.update("", false, 'w');
+            if (!sess.select("coban_mati")) return fail("select coban_mati before board read failed");
+            if (!sess.view().active || sess.view().status != trap::TrapStatus::Armed) return fail("not Armed before board");
+
+            auto v = sess.update(s0.toFen(), true, 'w');
+            if (v.status != trap::TrapStatus::Armed || v.moveUci != "e2e4") return fail("Armed at startpos wrong");
+
+            // Following
+            v = sess.update(s1.toFen(), true, 'w');
+            if (v.status != trap::TrapStatus::Following || !v.moveUci.empty() || v.expectedReplies.empty()) {
+                return fail("Following after 1.e4 wrong");
+            }
+            v = sess.update(s2.toFen(), true, 'w');
+            if (v.status != trap::TrapStatus::Following || v.moveUci != "d1h5" || v.step != 2) {
+                return fail("Following after 1...e5 wrong");
+            }
+
+            // Invalid reading keeps last state (no flicker, not Broken)
+            v = sess.update("", false, 'w');
+            if (v.status != trap::TrapStatus::Following || v.moveUci != "d1h5") {
+                return fail("invalid reading altered TrapSession state");
+            }
+
+            // Opponent deviates -> Broken (Opponent) with no move
+            v = sess.update(devOpp.toFen(), true, 'w');
+            if (v.status != trap::TrapStatus::Broken || v.brokenBy != trap::BrokenBy::Opponent || !v.moveUci.empty()) {
+                return fail("opponent deviation not Broken(Opponent)");
+            }
+
+            // Take-back back into tree -> Following again
+            v = sess.update(s2.toFen(), true, 'w');
+            if (v.status != trap::TrapStatus::Following || v.moveUci != "d1h5") {
+                return fail("take-back did not restore Following");
+            }
+
+            // User deviates -> Broken (User) with no move
+            v = sess.update(devUser.toFen(), true, 'w');
+            if (v.status != trap::TrapStatus::Broken || v.brokenBy != trap::BrokenBy::User || !v.moveUci.empty()) {
+                return fail("user deviation not Broken(User)");
+            }
+
+            // Back to tree and complete line -> Completed with no move
+            sess.update(s6.toFen(), true, 'w');
+            v = sess.update(s7.toFen(), true, 'w');
+            if (v.status != trap::TrapStatus::Completed || !v.moveUci.empty()) {
+                return fail("end of line not Completed");
+            }
+
+            // New game (startpos after game moved on) clears selection
+            v = sess.update(s0.toFen(), true, 'w');
+            if (v.active || v.status != trap::TrapStatus::None) {
+                return fail("new game did not clear active trap");
+            }
+
+            // Unreachable trap refused with message
+            sess.update(devOpp.toFen(), true, 'w');
+            std::string refuse;
+            if (sess.select("coban_mati", &refuse) || refuse.empty() || sess.view().active) {
+                return fail("unreachable trap was not refused");
+            }
+
+            // Re-selecting active trap turns it off
+            sess.update(s0.toFen(), true, 'w');
+            if (!sess.select("coban_mati") || !sess.view().active) return fail("re-select setup failed");
+            if (!sess.select("coban_mati") || sess.view().active) return fail("re-selecting active trap did not turn it off");
+
+            // Changing userSide clears selection
+            if (!sess.select("coban_mati") || !sess.view().active) return fail("side change setup failed");
+            v = sess.update(s0.toFen(), true, 'b');
+            if (v.active) return fail("changing userSide did not clear trap");
+        }
+
+        // 20b2. Whoever left the line first stays the one named, also after the next moves
+        {
+            trap::TrapSession ts;
+            BoardState pos = BoardState::startingPosition();
+            ts.update(pos.toFen(), true, 'w');
+            if (!ts.select("coban_mati")) return fail("TrapSession select for blame test");
+            for (const char* mv : {"e2e4", "e7e5", "d1h5", "b8c6", "f1c4", "g7g6", "h5f3"}) {
+                BoardState next;
+                if (!pos.afterMove(mv, next)) return fail("blame test move");
+                pos = next;
+                ts.update(pos.toFen(), true, 'w');
+            }
+            if (ts.view().status != trap::TrapStatus::Broken || ts.view().brokenBy != trap::BrokenBy::Opponent) {
+                return fail("TrapSession blamed the user for the opponent's deviation");
+            }
+        }
+
+        // 20c. HoldGesture: short click replayed, drag replayed, hold opens, disarm while held
+        {
+            // Short click (< 180 ms)
+            input::HoldGesture g1;
+            auto a = g1.onDown(100, 100, 1000, true);
+            if (!a.swallow || a.replayClick) return fail("HoldGesture short click down");
+            a = g1.onUp(1080);
+            if (!a.swallow || !a.replayClick || a.opened || a.closed) return fail("HoldGesture short click up");
+
+            // Drag (> 12 px before 180 ms)
+            input::HoldGesture g2;
+            g2.onDown(100, 100, 2000, true);
+            a = g2.onMove(120, 100, 2050);
+            if (!a.replayDown || a.opened) return fail("HoldGesture drag did not replay down");
+            a = g2.onUp(2300);
+            if (!a.swallow || !a.replayUp || a.replayClick || a.closed) return fail("HoldGesture drag up was not replayed after the press");
+
+            // Hold (>= 180 ms)
+            input::HoldGesture g3;
+            g3.onDown(100, 100, 3000, true);
+            a = g3.onTick(3179);
+            if (a.opened) return fail("HoldGesture opened before 180 ms");
+            a = g3.onTick(3180);
+            if (!a.opened || !g3.isOpen()) return fail("HoldGesture did not open at 180 ms");
+            a = g3.onUp(3500);
+            if (!a.swallow || !a.closed || g3.isOpen()) return fail("HoldGesture hold up did not close+swallow");
+
+            // Disarm while Pending replays down and passes through up
+            input::HoldGesture g4;
+            g4.onDown(100, 100, 4000, true);
+            a = g4.onDisarm();
+            if (!a.replayDown) return fail("HoldGesture disarm while Pending did not replay down");
+            a = g4.onUp(4100);
+            if (!a.swallow || !a.replayUp) return fail("HoldGesture up after Pending disarm was not replayed");
+
+            // Disarm while Active closes and swallows the orphan up
+            input::HoldGesture g5;
+            g5.onDown(100, 100, 5000, true);
+            g5.onTick(5200);
+            a = g5.onDisarm();
+            if (!a.closed || g5.isOpen()) return fail("HoldGesture disarm while Active did not close");
+            a = g5.onUp(5400);
+            if (!a.swallow) return fail("HoldGesture orphan up after Active disarm was not swallowed");
+        }
+
+        // 20d. pickSlice at dead zone and slice borders (6 slices, slice 0 at top, clockwise)
+        {
+            if (overlay::pickSlice(0.0f, 0.0f, 6, 96.0f) != -1 ||
+                overlay::pickSlice(0.0f, -96.0f, 6, 96.0f) != -1 ||
+                overlay::pickSlice(0.0f, -97.0f, 6, 96.0f) != 0 ||
+                overlay::pickSlice(0.0f, -5000.0f, 6, 96.0f) != 0) {
+                return fail("pickSlice deadZone / top check failed");
+            }
+            constexpr float kDeg = 3.14159265358979323846f / 180.0f;
+            auto atDeg = [&](float degClockwiseFromTop) {
+                const float r = 200.0f;
+                const float rad = degClockwiseFromTop * kDeg;
+                return overlay::pickSlice(r * std::sin(rad), -r * std::cos(rad), 6, 96.0f);
+            };
+            if (atDeg(0.0f) != 0 || atDeg(29.0f) != 0 || atDeg(31.0f) != 1 ||
+                atDeg(89.0f) != 1 || atDeg(91.0f) != 2 ||
+                atDeg(149.0f) != 2 || atDeg(151.0f) != 3 ||
+                atDeg(209.0f) != 3 || atDeg(211.0f) != 4 ||
+                atDeg(269.0f) != 4 || atDeg(271.0f) != 5 ||
+                atDeg(329.0f) != 5 || atDeg(331.0f) != 0) {
+                return fail("pickSlice border angles wrong");
+            }
+        }
+
+        // 20e. Config round-trip, clamping and old-file defaults
+        {
+            fs::path tmpDir = fs::temp_directory_path() / "chess_overlay_test_trap_cfg";
+            std::error_code ec;
+            fs::remove_all(tmpDir, ec);
+            fs::create_directories(tmpDir, ec);
+
+            ConfigManager cm(tmpDir.string());
+            OverlayConfig def;
+            if (!def.trapWheel || def.trapTriggerVk != VK_MBUTTON) return fail("OverlayConfig trap defaults wrong");
+
+            OverlayConfig c1;
+            c1.trapWheel = false;
+            c1.trapTriggerVk = VK_XBUTTON1;
+            if (!cm.saveLastConfig(c1)) return fail("trap config save failed");
+            OverlayConfig c2;
+            if (!cm.loadLastConfig(c2) || c2.trapWheel || c2.trapTriggerVk != VK_XBUTTON1) {
+                return fail("trap config round-trip failed");
+            }
+
+            // Old file without trapWheel / trapTriggerVk uses defaults
+            {
+                std::ofstream oldOut(tmpDir / "last_config.ini", std::ios::trunc);
+                oldOut << "targetElo=1500\narrowCount=2\n";
+            }
+            OverlayConfig oldCfg;
+            if (!cm.loadLastConfig(oldCfg) || oldCfg.targetElo != 1500 ||
+                !oldCfg.trapWheel || oldCfg.trapTriggerVk != VK_MBUTTON) {
+                return fail("old config file trap defaults failed");
+            }
+
+            // Disallowed VK is sanitized back to VK_MBUTTON
+            {
+                std::ofstream badOut(tmpDir / "last_config.ini", std::ios::trunc);
+                badOut << "trapTriggerVk=" << static_cast<int>('A') << "\n";
+            }
+            OverlayConfig badCfg;
+            if (!cm.loadLastConfig(badCfg) || badCfg.trapTriggerVk != VK_MBUTTON) {
+                return fail("disallowed trapTriggerVk was not clamped to VK_MBUTTON");
+            }
+
+            fs::remove_all(tmpDir, ec);
+        }
+
+        std::cout << "[PASS] TrapWheel: 12 traps legal & conflict-free (" << mateLineCount
+                  << " mate lines), TrapSession, HoldGesture, pickSlice, config\n";
+    }
+
     std::cout << "=== ALL SELF-TESTS PASSED ===\n";
     return 0;
 }
@@ -2304,6 +2598,7 @@ int main(int argc, char** argv) {
     std::atomic<bool> toggleSideRequested{false};
     std::atomic<bool> resetLiveGameRequested{false};
     std::atomic<bool> manualRectCommitted{false};
+    std::atomic<int> activeTrapIndex{-1};
     BoardRect pendingManualRect{};
 
     std::mutex liveGameMutex;
@@ -2926,10 +3221,14 @@ int main(int argc, char** argv) {
                 char userSide = mySideOf(localCfg);
                 if (userSide == 0) userSide = localCfg.flipped ? 'b' : 'w';
                 review.update(lookup, userSide);
+                const trap::Trap* activeTrap = trap::byIndex(activeTrapIndex.load(std::memory_order_acquire));
                 auto newMistakes = review.takeMistakes();
                 if (!newMistakes.empty()) {
                     const int64_t nowTs = static_cast<int64_t>(std::time(nullptr));
                     for (const auto& m : newMistakes) {
+                        if (activeTrap && trap::isTrapMove(*activeTrap, m.beforeFen, m.playedUci)) {
+                            continue;
+                        }
                         mistakeBook.addMistake(m, nowTs);
                     }
                 }
@@ -3019,8 +3318,18 @@ int main(int argc, char** argv) {
                 sharedStatus.currentFen = hasBoardState ? boardState.toFen() : std::string(); // Never arrows for an old board
                 if (hasBoardState) sharedStatus.sideToMove = boardState.sideToMove;
                 sharedStatus.threatUci = threatUci;
-                sharedStatus.lastVerdict = review.last();
-                sharedStatus.lastMistake = review.lastMistake();
+                const trap::Trap* activeTrap = trap::byIndex(activeTrapIndex.load(std::memory_order_acquire));
+                MoveVerdict verdict = review.last();
+                // Only the user's own trap moves lose their badge; the opponent's mistakes are still marked.
+                if (activeTrap && verdict.valid && trap::isOwnTrapPosition(*activeTrap, verdict.afterFen)) {
+                    verdict = MoveVerdict{};
+                }
+                LiveMistakeNotice notice = review.lastMistake();
+                if (activeTrap && notice.valid && trap::isOwnTrapPosition(*activeTrap, notice.afterFen)) {
+                    notice = LiveMistakeNotice{};
+                }
+                sharedStatus.lastVerdict = verdict;
+                sharedStatus.lastMistake = notice;
                 for (int c = 0; c < 2; ++c) {
                     sharedStatus.liveAccuracy[c] = review.accuracy(c == 1);
                     sharedStatus.liveGraded[c] = review.gradedMoves(c == 1);
@@ -3048,6 +3357,13 @@ int main(int argc, char** argv) {
     HudRenderer hud;
     MoveStabilizer stabilizer;
     HintLadderState hintLadder;
+    trap::TrapSession trapSession;
+    input::HoldTrigger holdTrigger;
+    overlay::TrapWheel trapWheel;
+    holdTrigger.configure(cfg.trapWheel, cfg.trapTriggerVk);
+    bool lastTrapWheelEnabled = cfg.trapWheel;
+    int lastTrapTriggerVk = cfg.trapTriggerVk;
+    bool trapKeyCaptureActive = false;
     HotkeyEdge hkInsert, hkF9, hkF8, hkF7, hkF6, hkF5, hkF4, hkEnter, hkF3, hkF10, hkF11;
 
     OverlayStatus frameStatus;
@@ -3058,14 +3374,14 @@ int main(int argc, char** argv) {
             std::lock_guard<std::mutex> lock(stateMutex);
             sharedCfg.showPanel = true;
         }
-        if (hkInsert.pressed(VK_INSERT) || hkF9.pressed(VK_F9)) {
+        if (!trapKeyCaptureActive && (hkInsert.pressed(VK_INSERT) || hkF9.pressed(VK_F9))) {
             std::lock_guard<std::mutex> lock(stateMutex);
             sharedCfg.showPanel = !sharedCfg.showPanel;
         }
-        if (hkF10.pressed(VK_F10)) {
+        if (!trapKeyCaptureActive && hkF10.pressed(VK_F10)) {
             overlay.requestClose();
         }
-        if (hkF11.pressed(VK_F11)) {
+        if (!trapKeyCaptureActive && hkF11.pressed(VK_F11)) {
             bool newAntiObs = true;
             OverlayConfig copyCfg;
             {
@@ -3078,7 +3394,7 @@ int main(int argc, char** argv) {
             capture.setPreferGdiNoLayered(!newAntiObs);
             configMgr.saveLastConfig(copyCfg);
         }
-        if (hkF8.pressed(VK_F8)) {
+        if (!trapKeyCaptureActive && hkF8.pressed(VK_F8)) {
             OverlayConfig copyCfg;
             OverlayStatus copyStatus;
             {
@@ -3096,7 +3412,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        if (hkF7.pressed(VK_F7)) {
+        if (!trapKeyCaptureActive && hkF7.pressed(VK_F7)) {
             OverlayConfig copyCfg;
             {
                 std::lock_guard<std::mutex> lock(stateMutex);
@@ -3105,7 +3421,7 @@ int main(int argc, char** argv) {
             }
             configMgr.saveLastConfig(copyCfg);
         }
-        if (hkF6.pressed(VK_F6)) {
+        if (!trapKeyCaptureActive && hkF6.pressed(VK_F6)) {
             OverlayConfig copyCfg;
             {
                 std::lock_guard<std::mutex> lock(stateMutex);
@@ -3116,10 +3432,10 @@ int main(int argc, char** argv) {
             }
             configMgr.saveLastConfig(copyCfg);
         }
-        if (hkF5.pressed(VK_F5)) {
+        if (!trapKeyCaptureActive && hkF5.pressed(VK_F5)) {
             toggleSideRequested = true;
         }
-        if (hkF3.pressed(VK_F3)) {
+        if (!trapKeyCaptureActive && hkF3.pressed(VK_F3)) {
             std::lock_guard<std::mutex> lock(stateMutex);
             sharedCfg.autoFlip = true;
             sharedCfg.selectingRegion = !sharedCfg.selectingRegion;
@@ -3211,7 +3527,7 @@ int main(int argc, char** argv) {
         };
         HintFilterOutput hintOut = applyHintLadder(hintIn, hintLadder.enabled(), hintLadder.stage());
 
-        const bool f4Pressed = hkF4.pressed(VK_F4);
+        const bool f4Pressed = !trapKeyCaptureActive && hkF4.pressed(VK_F4);
         const bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
         if (f4Pressed && !altDown && !ImGui::GetIO().WantTextInput &&
             hintLadder.advance(hintOut.hint.ready)) {
@@ -3223,9 +3539,40 @@ int main(int argc, char** argv) {
         frameStatus.displayLines = std::move(hintOut.displayLines);
         frameStatus.hint = std::move(hintOut.hint);
 
+        char trapUserSide = mySideOf(frameCfg);
+        if (trapUserSide == 0) trapUserSide = frameCfg.flipped ? 'b' : 'w';
+        frameStatus.trap = trapSession.update(frameStatus.currentFen, frameStatus.fenValid, trapUserSide);
+        activeTrapIndex.store(trapSession.activeIndex(), std::memory_order_release);
+
         OverlayActions actions;
         InteractiveRect panelRect{};
         hud.render(frameCfg, frameStatus, actions, panelRect, overlay.dpiScale(), overlay.pieceTextures(), &mistakeBook);
+
+        trapKeyCaptureActive = actions.trapCapturingKey;
+        if (actions.clearTrapRequested) {
+            trapSession.clear();
+            frameStatus.trap = trapSession.view();
+            activeTrapIndex.store(-1, std::memory_order_release);
+        }
+
+        // An open wheel stays open when one frame of the board could not be read.
+        const bool canOpenTrapWheel =
+            frameCfg.trapWheel && ((frameStatus.boardLocked && frameStatus.boardVisible) || trapWheel.isOpen()) &&
+            !frameCfg.selectingRegion && !ImGui::GetIO().WantTextInput && !trapKeyCaptureActive;
+        holdTrigger.setArmed(canOpenTrapWheel);
+        const bool triggerHeld = holdTrigger.isHeld();
+        const overlay::TrapWheelOutput wheelOut = trapWheel.updateAndDraw(
+            triggerHeld, canOpenTrapWheel, trapUserSide, trapSession,
+            overlay.hwnd(), overlay.dpiScale(), overlay.pieceTextures()
+        );
+        if (wheelOut.cancelled) {
+            holdTrigger.cancelCurrentHold();
+        }
+        if (wheelOut.committed && !wheelOut.selectedId.empty()) {
+            trapSession.select(wheelOut.selectedId);
+            frameStatus.trap = trapSession.view();
+            activeTrapIndex.store(trapSession.activeIndex(), std::memory_order_release);
+        }
 
         POINT overlayOrigin{0, 0};
         if (overlay.hwnd()) {
@@ -3456,8 +3803,20 @@ int main(int argc, char** argv) {
         if (actions.toggleSideToMove) toggleSideRequested = true;
         if (actions.exitRequested) overlay.requestClose();
 
-        overlay.endFrame(frameCfg.selectingRegion, panelRect);
+        if (frameCfg.trapWheel != lastTrapWheelEnabled || frameCfg.trapTriggerVk != lastTrapTriggerVk) {
+            lastTrapWheelEnabled = frameCfg.trapWheel;
+            lastTrapTriggerVk = frameCfg.trapTriggerVk;
+            if (!frameCfg.trapWheel) {
+                trapWheel.forceClose();
+            }
+            holdTrigger.configure(frameCfg.trapWheel, frameCfg.trapTriggerVk);
+        }
+
+        overlay.endFrame(frameCfg.selectingRegion || wheelOut.open, panelRect);
     }
+
+    trapWheel.forceClose();
+    holdTrigger.shutdown();
 
     {
         std::lock_guard<std::mutex> lock(stateMutex);

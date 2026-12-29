@@ -8,6 +8,7 @@
 #include "analysis/mistake_book.h"
 #include "analysis/mistake_reason.h"
 #include "analysis/player_analyzer.h"
+#include "analysis/trap_book.h"
 #include "chess/board_state.h"
 #include "engine/stockfish_uci.h"
 #include "overlay/dx11_overlay.h"
@@ -53,6 +54,9 @@ struct OverlayConfig {
     int coachArrowCount = 1; // 1..3 max recommendations
     std::string coachUsername;
 
+    bool trapWheel = true;
+    int trapTriggerVk = 4; // VK_MBUTTON
+
     std::string activeProfile = "Varsayilan";
 };
 
@@ -94,6 +98,7 @@ struct OverlayStatus {
     std::string fetchError;
     int dueMistakes = 0;
     PracticeEvalResult practiceEvalResult;
+    trap::TrapView trap;
 };
 
 struct OverlayActions {
@@ -136,6 +141,8 @@ struct OverlayActions {
     bool suppressEnterHotkey = false;
     bool practiceEvalRequested = false;
     PracticeEvalRequest practiceEvalReq;
+    bool clearTrapRequested = false;
+    bool trapCapturingKey = false;
 };
 
 class HudRenderer {
@@ -298,4 +305,11 @@ private:
     // Live "Neden hata?" box 12 s timeout tracking
     uint64_t shownMistakeId_ = 0;
     std::chrono::steady_clock::time_point mistakeShownAt_{};
+
+    // Trap wheel key-rebinding & 6 s status box timeout tracking
+    bool capturingTrapKey_ = false;
+    bool prevCaptureKeys_[256]{};
+    std::string trapKeyError_;
+    uint64_t shownTrapEventId_ = 0;
+    std::chrono::steady_clock::time_point trapEventShownAt_{};
 };

@@ -56,9 +56,44 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     const BoardRect& r = status.boardRect;
     float sq = static_cast<float>(r.size) / 8.0f;
+    // Last line of defence: never draw an arrow whose move is impossible for the piece on its start square
+    // (checking both the tracked board and the pieces most recently recognized from the board pixels).
+    auto arrowMatchesBoard = [&](const std::string& uci, char expectedSide) -> bool {
+        if (uci.size() < 4) return false;
+        if (status.fenValid && !BoardState::canMovePiece(status.detectedBoard, uci, expectedSide)) {
+            return false;
+        }
+        if (status.hasSeenBoard && !BoardState::canMovePiece(status.seenBoard, uci, expectedSide)) {
+            return false;
+        }
+        return true;
+    };
+
+    bool showForSide = true;
+    if (cfg.myColor == 0) {
+        char mySide = cfg.flipped ? 'b' : 'w';
+        if (status.sideToMove != mySide) showForSide = false;
+    } else if (cfg.myColor == 1 && status.sideToMove != 'w') {
+        showForSide = false;
+    } else if (cfg.myColor == 2 && status.sideToMove != 'b') {
+        showForSide = false;
+    }
+
+    bool drawTrapArrow = false;
+    int trapFr = 0, trapFc = 0, trapTr = 0, trapTc = 0;
+    if (cfg.showArrows && showForSide && status.trap.active &&
+        (status.trap.status == trap::TrapStatus::Following || status.trap.status == trap::TrapStatus::Armed) &&
+        !status.trap.moveUci.empty() &&
+        arrowMatchesBoard(status.trap.moveUci, status.sideToMove) &&
+        uciToBoardRC(status.trap.moveUci.substr(0, 2), trapFr, trapFc) &&
+        uciToBoardRC(status.trap.moveUci.substr(2, 2), trapTr, trapTc)) {
+        drawTrapArrow = true;
+    }
+
     // Arrows fade in once per position and then stand still. A steady picture is easier to read,
     // and the full-screen window only has to be redrawn when something really changed.
-    const bool haveArrows = (cfg.coachMode ? status.coachDecision.active : !status.displayLines.empty()) ||
+    const bool haveArrows = drawTrapArrow ||
+                            (cfg.coachMode ? status.coachDecision.active : !status.displayLines.empty()) ||
                             (status.hint.enabled && status.hint.ready);
     if (!haveArrows) {
         shownArrows_.clear();
@@ -93,16 +128,6 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
         drawCorner(ImVec2(x1, y0), ImVec2(-arm, 0), ImVec2(0, arm));
         drawCorner(ImVec2(x0, y1), ImVec2(arm, 0), ImVec2(0, -arm));
         drawCorner(ImVec2(x1, y1), ImVec2(-arm, 0), ImVec2(0, -arm));
-    }
-
-    bool showForSide = true;
-    if (cfg.myColor == 0) {
-        char mySide = cfg.flipped ? 'b' : 'w';
-        if (status.sideToMove != mySide) showForSide = false;
-    } else if (cfg.myColor == 1 && status.sideToMove != 'w') {
-        showForSide = false;
-    } else if (cfg.myColor == 2 && status.sideToMove != 'b') {
-        showForSide = false;
     }
 
     if (cfg.showEvalBar && !status.analysis.lines.empty() && status.analysis.fen == status.currentFen) {
@@ -151,22 +176,9 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
         dl->AddText(ImVec2(barX0 + 2, labelY), IM_COL32(242, 246, 252, 255), evalStr.c_str());
     }
 
-    // Last line of defence: never draw an arrow whose move is impossible for the piece on its start square
-    // (checking both the tracked board and the pieces most recently recognized from the board pixels).
-    auto arrowMatchesBoard = [&](const std::string& uci, char expectedSide) -> bool {
-        if (uci.size() < 4) return false;
-        if (status.fenValid && !BoardState::canMovePiece(status.detectedBoard, uci, expectedSide)) {
-            return false;
-        }
-        if (status.hasSeenBoard && !BoardState::canMovePiece(status.seenBoard, uci, expectedSide)) {
-            return false;
-        }
-        return true;
-    };
-
-    // Opponent's threat, drawn below the suggestions
+    // Opponent's threat, drawn below the suggestions (omitted while a trap arrow is shown)
     const char oppSide = (status.sideToMove == 'w') ? 'b' : 'w';
-    if (cfg.showThreat && cfg.showArrows && showForSide && haveArrows && arrowMatchesBoard(status.threatUci, oppSide)) {
+    if (!drawTrapArrow && cfg.showThreat && cfg.showArrows && showForSide && haveArrows && arrowMatchesBoard(status.threatUci, oppSide)) {
         int fr = 0, fc = 0, tr = 0, tc = 0;
         if (uciToBoardRC(status.threatUci.substr(0, 2), fr, fc) && uciToBoardRC(status.threatUci.substr(2, 2), tr, tc)) {
             ImVec2 to = squareCenter(r, tr, tc, cfg.flipped);
@@ -178,7 +190,7 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
     }
 
     // Hint ladder stage 2: soft pulse-free glow on the START square of the best suggestion (no destination)
-    if (status.hint.enabled && status.hint.ready && status.hint.stage == 2 &&
+    if (!drawTrapArrow && status.hint.enabled && status.hint.ready && status.hint.stage == 2 &&
         cfg.showArrows && showForSide && status.hint.fromSquare.size() == 2) {
         int fr = 0, fc = 0;
         if (uciToBoardRC(status.hint.fromSquare, fr, fc)) {
@@ -201,12 +213,47 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
         }
     }
 
-    // Hint ladder HUD box, Coach box, and "Neden hata?" box share one stacked layout below the board
+    // Trap box, Hint ladder HUD box, Coach box, and "Neden hata?" box share one stacked layout below the board
     // (or above the board when there is no room below) so they never overlap.
+    bool drawTrapBox = false;
+    std::string trapHdr;
+    std::string trapBody;
+    ImU32 trapBorderCol = ui::kBoxwood;
+    ImU32 trapHdrCol = ui::kBoxwood;
+    if (cfg.showArrows && status.trap.active) {
+        const auto st = status.trap.status;
+        if (st == trap::TrapStatus::Armed || st == trap::TrapStatus::Following) {
+            drawTrapBox = true;
+            if (status.trap.total > 0) {
+                trapHdr = "Tuzak: " + status.trap.name + " · " +
+                          std::to_string(status.trap.step) + "/" + std::to_string(status.trap.total);
+            } else {
+                trapHdr = "Tuzak: " + status.trap.name;
+            }
+            trapBody = status.trap.message;
+            trapBorderCol = ui::kBoxwood;
+            trapHdrCol = ui::kBoxwood;
+        } else if (st == trap::TrapStatus::Broken || st == trap::TrapStatus::Completed) {
+            const auto now = std::chrono::steady_clock::now();
+            if (status.trap.eventId != shownTrapEventId_) {
+                shownTrapEventId_ = status.trap.eventId;
+                trapEventShownAt_ = now;
+            }
+            const float elapsed = std::chrono::duration<float>(now - trapEventShownAt_).count();
+            if (elapsed < 6.0f) {
+                drawTrapBox = true;
+                trapHdr = "Tuzak: " + status.trap.name;
+                trapBody = status.trap.message;
+                trapBorderCol = (st == trap::TrapStatus::Completed) ? ui::kGood : ui::kBad;
+                trapHdrCol = (st == trap::TrapStatus::Completed) ? ui::kGood : ui::kBad;
+            }
+        }
+    }
+
     const bool drawHintBox =
-        status.hint.enabled && status.hint.ready && status.hint.stage < 3 && cfg.showArrows && showForSide;
+        !drawTrapArrow && status.hint.enabled && status.hint.ready && status.hint.stage < 3 && cfg.showArrows && showForSide;
     const bool drawCoachBox =
-        !drawHintBox && cfg.coachMode && cfg.showArrows && showForSide && status.coachDecision.active && cfg.coachShowBoardBox;
+        !drawTrapArrow && !drawHintBox && cfg.coachMode && cfg.showArrows && showForSide && status.coachDecision.active && cfg.coachShowBoardBox;
 
     bool drawMistakeBox = false;
     {
@@ -237,6 +284,18 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
     const float lineH = ImGui::GetTextLineHeight();
     const float maxBoxW = std::clamp(static_cast<float>(r.size), 280.0f * dpiScale, 520.0f * dpiScale);
     const float boxGap = 6.0f * dpiScale;
+
+    // Measure Trap box
+    float trapBoxW = 0.0f, trapBoxH = 0.0f, trapWrapW = 0.0f;
+    ImVec2 trapBodySz(0.0f, 0.0f);
+    if (drawTrapBox) {
+        trapBoxW = maxBoxW;
+        trapWrapW = std::max(40.0f * dpiScale, trapBoxW - padX * 2.0f);
+        if (!trapBody.empty()) {
+            trapBodySz = ImGui::GetFont()->CalcTextSizeA(fontSz, FLT_MAX, trapWrapW, trapBody.c_str());
+        }
+        trapBoxH = padY * 2.0f + lineH + (trapBodySz.y > 0.0f ? (3.0f * dpiScale + trapBodySz.y) : 0.0f);
+    }
 
     // Measure Hint box
     const char* hintKeyPrompt = (status.hint.stage == 0) ? "F4: ipucu"
@@ -306,6 +365,7 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
         totalBoxesH += h;
         ++activeBoxCount;
     };
+    addBoxHeight(trapBoxH);
     addBoxHeight(hintBoxH);
     addBoxHeight(coachBoxH);
     addBoxHeight(mistakeBoxH);
@@ -315,6 +375,22 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
     float stackY = (r.y + r.size + totalBoxesH + 10.0f < dispH)
         ? (r.y + r.size + 8.0f)
         : std::max(8.0f, static_cast<float>(r.y) - totalBoxesH - 8.0f);
+
+    // Draw Trap box
+    if (drawTrapBox) {
+        const ImVec2 b0(boxX, stackY);
+        const ImVec2 b1(boxX + trapBoxW, stackY + trapBoxH);
+        dl->AddRectFilled(b0, b1, IM_COL32(19, 38, 31, 240), 8.0f);
+        dl->AddRect(b0, b1, trapBorderCol, 8.0f, 0, 1.8f);
+        float curY = stackY + padY;
+        dl->AddText(ImGui::GetFont(), fontSz, ImVec2(boxX + padX, curY), trapHdrCol, trapHdr.c_str());
+        if (trapBodySz.y > 0.0f) {
+            curY += lineH + 3.0f * dpiScale;
+            dl->AddText(ImGui::GetFont(), fontSz, ImVec2(boxX + padX, curY),
+                IM_COL32(236, 242, 248, 255), trapBody.c_str(), nullptr, trapWrapW);
+        }
+        stackY += trapBoxH + boxGap;
+    }
 
     // Draw Hint box
     if (drawHintBox) {
@@ -342,7 +418,27 @@ void HudRenderer::drawBoardOverlay(const OverlayConfig& cfg, const OverlayStatus
         stackY += hintBoxH + boxGap;
     }
 
-    if (cfg.coachMode && cfg.showArrows && showForSide && status.coachDecision.active) {
+    if (drawTrapArrow) {
+        auto drawSqHighlight = [&](int rr, int cc, ImU32 fillCol, ImU32 borderCol) {
+            int sr = cfg.flipped ? (7 - rr) : rr;
+            int sc = cfg.flipped ? (7 - cc) : cc;
+            ImVec2 p0(r.x + sc * sq, r.y + sr * sq);
+            ImVec2 p1(p0.x + sq, p0.y + sq);
+            dl->AddRectFilled(p0, p1, fillCol);
+            dl->AddRect(p0, p1, borderCol, 2.0f, 0, 2.4f * dpiScale);
+        };
+        const int ringAlpha = static_cast<int>(215 * arrowFade_);
+        drawSqHighlight(trapFr, trapFc, IM_COL32(222, 172, 95, 38), IM_COL32(222, 172, 95, ringAlpha));
+        drawSqHighlight(trapTr, trapTc, IM_COL32(222, 172, 95, 62), IM_COL32(222, 172, 95, std::min(255, ringAlpha + 30)));
+
+        ImVec2 fromPt = squareCenter(r, trapFr, trapFc, cfg.flipped);
+        ImVec2 toPt = squareCenter(r, trapTr, trapTc, cfg.flipped);
+        char promo = (status.trap.moveUci.size() >= 5) ? status.trap.moveUci[4] : 0;
+        float baseW = std::clamp(sq * 0.16f, 6.0f, 15.0f);
+        float headLen = std::clamp(sq * 0.34f, 14.0f, 30.0f);
+        ImU32 trapArrowCol = IM_COL32(222, 172, 95, static_cast<int>(std::clamp(opacity, 0.0f, 1.0f) * 255.0f));
+        drawArrow(dl, fromPt, toPt, trapArrowCol, baseW, headLen, promo, 0);
+    } else if (cfg.coachMode && cfg.showArrows && showForSide && status.coachDecision.active) {
         const CoachDecision& cd = status.coachDecision;
         auto drawCoachMove = [&](const std::string& uci, ImU32 arrowCol, ImU32 sqFill, ImU32 sqBorder, float thicknessScale, int badge) {
             if (!arrowMatchesBoard(uci, status.sideToMove)) return;
