@@ -9,6 +9,7 @@
 #include "analysis/move_stabilizer.h"
 #include "analysis/player_analyzer.h"
 #include "analysis/trap_book.h"
+#include "analysis/trap_elo.h"
 #include "capture/screen_capture.h"
 #include "chess/board_state.h"
 #include "chess/pgn_parser.h"
@@ -2291,6 +2292,24 @@ int runSelfTest() {
             }
         }
 
+        // 20b4. Wheel by rating: complete, best first, changes with the rating, own list when off
+        for (char side : {'w', 'b'}) {
+            for (int elo = trap::kMinElo; elo <= trap::kMaxElo; elo += 50) {
+                const auto r = trap::rankedTraps(side, elo);
+                if (r.size() != 12) return fail("rating ranking is incomplete");
+                for (size_t i = 0; i < r.size(); ++i) {
+                    if (i > 0 && trap::eloFit(*r[i], elo) > trap::eloFit(*r[i - 1], elo)) return fail("rating ranking is not sorted");
+                    if (!*trap::eloReason(*r[i], elo)) return fail("trap has no reason for a rating");
+                }
+                if (trap::eloFit(*r[0], elo) < 50) return fail("no useful trap for a rating");
+            }
+            if (trap::activeWheel("", 3, 600, side).size() != 3 || trap::activeWheel("", 6, 1300, side).size() != 6 ||
+                trap::activeWheel("", 3, 600, side) == trap::activeWheel("", 3, 1600, side) ||
+                trap::activeWheel("", 0, 600, side) != trap::wheelTraps("", side)) {
+                return fail("wheel by rating");
+            }
+        }
+
         // 20c. HoldGesture: short click replayed, drag replayed, hold opens, disarm while held
         {
             // Short click (< 180 ms)
@@ -2382,13 +2401,15 @@ int runSelfTest() {
             c1.trapTriggerVk = VK_XBUTTON1;
             c1.trapWheelBlack = "mortimer,stafford_gambiti,from_gambiti";
             c1.trapHoldMs = 300;
+            c1.trapElo = 650;
+            c1.trapAutoWhite = 3;
             c1.trapWheelSize = 1.25f;
             c1.trapWheelDim = 0.1f;
             c1.trapWheelTags = false;
             if (!cm.saveLastConfig(c1)) return fail("trap config save failed");
             OverlayConfig c2;
             if (!cm.loadLastConfig(c2) || c2.trapWheelBlack != c1.trapWheelBlack || c2.trapWheel || c2.trapTriggerVk != VK_XBUTTON1 ||
-                c2.trapHoldMs != 300 || std::abs(c2.trapWheelSize - 1.25f) > 0.001f || std::abs(c2.trapWheelDim - 0.1f) > 0.001f || c2.trapWheelTags) {
+                c2.trapElo != 650 || c2.trapAutoWhite != 3 || c2.trapAutoBlack != 0 || c2.trapHoldMs != 300 || std::abs(c2.trapWheelSize - 1.25f) > 0.001f || std::abs(c2.trapWheelDim - 0.1f) > 0.001f || c2.trapWheelTags) {
                 return fail("trap config round-trip failed");
             }
 
@@ -3597,7 +3618,9 @@ int main(int argc, char** argv) {
         const bool triggerHeld = holdTrigger.isHeld();
         const overlay::TrapWheelOutput wheelOut = trapWheel.updateAndDraw(
             triggerHeld, canOpenTrapWheel,
-            trap::wheelTraps(trapUserSide == 'b' ? frameCfg.trapWheelBlack : frameCfg.trapWheelWhite, trapUserSide), trapSession,
+            trap::activeWheel(trapUserSide == 'b' ? frameCfg.trapWheelBlack : frameCfg.trapWheelWhite,
+                              trapUserSide == 'b' ? frameCfg.trapAutoBlack : frameCfg.trapAutoWhite, frameCfg.trapElo, trapUserSide),
+            trapSession,
             overlay.hwnd(), overlay.dpiScale(), overlay.pieceTextures(),
             {frameCfg.trapWheelSize, frameCfg.trapWheelDim, frameCfg.trapWheelTags}
         );

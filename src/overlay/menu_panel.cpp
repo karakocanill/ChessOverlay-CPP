@@ -1,5 +1,6 @@
 // The F9 menu: a chess file as navigation (one square and piece per page) and nine pages.
 #include "analysis/move_story.h"
+#include "analysis/trap_elo.h"
 #include "input/hold_trigger.h"
 #include "overlay/hud_renderer.h"
 #include "overlay/hud_shared.h"
@@ -10,6 +11,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -997,7 +999,7 @@ void HudRenderer::drawWheelPage(OverlayConfig& cfg, OverlayActions& actions, flo
         capturingTrapKey_ = false;
         trapKeyError_.clear();
     }
-    ImGui::SetCursorScreenPos(ImVec2(top.x, top.y + px(ed.tab == kWheelSettings ? 42.0f : 52.0f)));
+    ImGui::SetCursorScreenPos(ImVec2(top.x, top.y + px(ed.tab == kWheelSettings ? 42.0f : 48.0f)));
     switch (ed.tab) {
         case kWheelMoves:    drawWheelMoves(cfg, dt, pieceTextures); break;
         case kWheelSettings: drawWheelSettings(cfg, actions); break;
@@ -1010,18 +1012,54 @@ void HudRenderer::drawWheelSlices(OverlayConfig& cfg, OverlayActions& actions, c
     TrapEditor& ed = trapEditor_;
     const char side = ed.side == 1 ? 'b' : 'w';
     std::string& ids = ed.side == 1 ? cfg.trapWheelBlack : cfg.trapWheelWhite;
-    std::vector<const trap::Trap*> wheel = trap::wheelTraps(ids, side);
+    int& autoCount = ed.side == 1 ? cfg.trapAutoBlack : cfg.trapAutoWhite;
+    std::vector<const trap::Trap*> wheel = trap::activeWheel(ids, autoCount, cfg.trapElo, side);
     std::vector<const trap::Trap*>& parked = ed.parked[ed.side == 1 ? 1 : 0];
-    const auto all = trap::trapsFor(side);
-    auto store = [&]() {
+    auto store = [&]() { // An own choice ends the automatic one for this side
         ids = trap::wheelIds(wheel);
+        autoCount = 0;
         actions.configChanged = true;
     };
 
     const float full = ImGui::GetContentRegionAvail().x;
     const float leftW = px(304.0f);
-    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const ImVec2 origin = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    // Who fills the wheel: the rating or the user
+    static const char* const kModes[2] = {"Eloma göre seç", "Kendim seçerim"};
+    int mode = autoCount > 0 ? 0 : 1;
+    ImGui::PushID(ed.side);
+    if (ui::segmented("wheel_mode", kModes, 2, &mode, 304.0f)) {
+        autoCount = mode == 0 ? static_cast<int>(wheel.size()) : 0;
+        ed.slot = 0;
+        actions.configChanged = true;
+    }
+    ImGui::PopID();
+    const float ex = origin.x + leftW + px(24.0f);
+    if (autoCount > 0) {
+        ui::drawText(dl, ui::fontText(), 14.5f, ImVec2(ex, origin.y + px(9.0f)), ui::kMuted, "Chess.com elon");
+        ImGui::SetCursorScreenPos(ImVec2(ex + px(112.0f), origin.y + px(1.0f)));
+        if (!ed.eloTyping) std::snprintf(ed.eloBuf, sizeof(ed.eloBuf), "%d", cfg.trapElo);
+        if (ui::input("##wheel_elo", "Elo", ed.eloBuf, 5, 72.0f)) actions.suppressEnterHotkey = true;
+        ed.eloTyping = ImGui::IsItemActive();
+        if (ed.eloTyping) {
+            actions.suppressEnterHotkey = true;
+            const int typed = std::atoi(ed.eloBuf);
+            if (typed >= trap::kMinElo && typed <= trap::kMaxElo && typed != cfg.trapElo) {
+                cfg.trapElo = typed;
+                actions.configChanged = true;
+            }
+        }
+        ImGui::SetCursorScreenPos(ImVec2(ex + px(200.0f), origin.y + px(5.0f)));
+        if (eloSlider("##wheel_elo_sl", &cfg.trapElo, 400, 2000)) actions.configChanged = true;
+    } else {
+        ui::drawText(dl, ui::fontText(), 14.5f, ImVec2(ex, origin.y + px(9.0f)), ui::kMuted, "Çarkta bir dilim seç, sonra tuzağa bas.");
+    }
+    const bool automatic = autoCount > 0;
+    wheel = trap::activeWheel(ids, autoCount, cfg.trapElo, side);
+    const auto all = automatic ? trap::rankedTraps(side, cfg.trapElo) : trap::trapsFor(side);
+    const ImVec2 p(origin.x, origin.y + px(44.0f));
 
     // Slice count. Traps cut off by a smaller wheel come back first when it grows again.
     ui::drawText(dl, ui::fontText(), 14.5f, p, ui::kMuted, "Çark kaç dilim olsun?");
@@ -1032,6 +1070,11 @@ void HudRenderer::drawWheelSlices(OverlayConfig& cfg, OverlayActions& actions, c
     ImGui::PushID(ed.side);
     if (ui::segmented("slice_count", kCounts, IM_ARRAYSIZE(kCounts), &countIdx, 304.0f)) {
         const size_t want = static_cast<size_t>(countIdx + trap::kMinWheelSlices);
+        if (automatic) {
+            autoCount = static_cast<int>(want);
+            wheel = trap::activeWheel(ids, autoCount, cfg.trapElo, side);
+            actions.configChanged = true;
+        }
         while (wheel.size() > want) {
             parked.insert(parked.begin(), wheel.back());
             wheel.pop_back();
@@ -1045,7 +1088,7 @@ void HudRenderer::drawWheelSlices(OverlayConfig& cfg, OverlayActions& actions, c
         fill(parked);
         fill(all);
         std::erase_if(parked, [&](const trap::Trap* t) { return std::find(wheel.begin(), wheel.end(), t) != wheel.end(); });
-        store();
+        if (!automatic) store();
     }
     ImGui::PopID();
     const int n = static_cast<int>(wheel.size());
@@ -1068,6 +1111,14 @@ void HudRenderer::drawWheelSlices(OverlayConfig& cfg, OverlayActions& actions, c
 
     const float by = wp.y + pic + px(12.0f);
     ImGui::SetCursorScreenPos(ImVec2(p.x, by));
+    if (automatic) {
+        // Why the selected trap suits this rating
+        const trap::Trap& t = *wheel[static_cast<size_t>(ed.slot)];
+        const int fit = trap::eloFit(t, cfg.trapElo);
+        const std::string head = std::string(t.name) + ": " + trap::eloVerdict(fit);
+        ui::drawTextFit(dl, ui::fontSemi(), 14.0f, ImVec2(p.x, by - px(4.0f)), leftW, fit >= 50 ? ui::kGood : fit >= 30 ? ui::kBoxwood : ui::kBad, head);
+        dl->AddText(ui::fontText(), px(13.5f), ImVec2(p.x, by + px(15.0f)), ui::col(ui::kMuted), trap::eloReason(t, cfg.trapElo), nullptr, leftW);
+    } else {
     int moveTo = -1;
     if (ui::iconButton("##slot_prev", ui::Icon::Prev, "Dilimi bir önceki yere al")) moveTo = (ed.slot + n - 1) % n;
     ImGui::SameLine(0.0f, px(4.0f));
@@ -1085,11 +1136,13 @@ void HudRenderer::drawWheelSlices(OverlayConfig& cfg, OverlayActions& actions, c
         ed.slot = 0;
         store();
     }
+    }
 
     // Right: every trap of this side. A click puts it in the selected slice.
-    const float lx = p.x + leftW + px(24.0f), lw = full - leftW - px(24.0f), rowH = px(37.0f);
+    const float lx = p.x + leftW + px(24.0f), lw = full - leftW - px(24.0f), rowH = px(34.0f);
     char title[64];
-    std::snprintf(title, sizeof(title), "%d. dilime hangi tuzak gelsin?", ed.slot + 1);
+    if (automatic) std::snprintf(title, sizeof(title), "%d eloya göre en iyiden en zayıfa", cfg.trapElo);
+    else std::snprintf(title, sizeof(title), "%d. dilime hangi tuzak gelsin?", ed.slot + 1);
     ui::drawText(dl, ui::fontText(), 14.5f, ImVec2(lx, p.y), ui::kMuted, title);
     const float ly = p.y + px(24.0f);
     for (int i = 0; i < static_cast<int>(all.size()); ++i) {
@@ -1098,7 +1151,7 @@ void HudRenderer::drawWheelSlices(OverlayConfig& cfg, OverlayActions& actions, c
         const int at = it == wheel.end() ? -1 : static_cast<int>(it - wheel.begin());
         const bool here = at == ed.slot;
         const ImVec2 a(lx, ly + i * rowH);
-        const float h = rowH - px(3.0f), watchW = px(56.0f);
+        const float h = rowH - px(2.0f), watchW = px(56.0f);
         ImGui::PushID(t->id);
         ImGui::SetCursorScreenPos(a);
         const bool put = ImGui::InvisibleButton("put", ImVec2(lw - watchW, h));
@@ -1110,23 +1163,28 @@ void HudRenderer::drawWheelSlices(OverlayConfig& cfg, OverlayActions& actions, c
 
         dl->AddRectFilled(a, ImVec2(a.x + lw, a.y + h), ui::col(here ? ui::kIvory : putHot ? ui::kControl : ui::kCard), px(7.0f));
         const ImVec2 c(a.x + px(18.0f), a.y + h * 0.5f);
-        if (at >= 0) {
+        if (at >= 0 || automatic) {
             char num[8];
-            std::snprintf(num, sizeof(num), "%d", at + 1);
-            dl->AddCircleFilled(c, px(10.0f), ui::col(here ? ui::kInk : ui::kControlHot));
+            std::snprintf(num, sizeof(num), "%d", automatic ? i + 1 : at + 1);
+            if (at >= 0) dl->AddCircleFilled(c, px(10.0f), ui::col(here ? ui::kInk : ui::kControlHot));
             const ImVec2 ts = ui::measure(ui::fontSemi(), 13.0f, num);
-            ui::drawText(dl, ui::fontSemi(), 13.0f, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), here ? ui::kIvory : ui::kText, num);
+            ui::drawText(dl, ui::fontSemi(), 13.0f, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), here ? ui::kIvory : at >= 0 ? ui::kText : ui::kMuted, num);
         } else {
             dl->AddCircle(c, px(9.0f), ui::col(ui::kLine), 0, px(1.4f));
         }
         const float tw = lw - watchW - px(40.0f);
-        ui::drawTextFit(dl, ui::fontSemi(), 14.5f, ImVec2(a.x + px(36.0f), a.y + px(1.5f)), tw, here ? ui::kInk : ui::kText, t->name);
-        ui::drawTextFit(dl, ui::fontText(), 12.5f, ImVec2(a.x + px(36.0f), a.y + px(17.0f)), tw, here ? ui::kInk : ui::kMuted, t->tagline);
+        ui::drawTextFit(dl, ui::fontSemi(), 14.5f, ImVec2(a.x + px(36.0f), a.y - px(0.5f)), tw, here ? ui::kInk : ui::kText, t->name);
+        const int fit = trap::eloFit(*t, cfg.trapElo);
+        const ImU32 sub = here ? ui::kInk : !automatic ? ui::kMuted : fit >= 50 ? ui::kGood : fit >= 30 ? ui::kBoxwood : ui::kBad;
+        ui::drawTextFit(dl, ui::fontText(), 12.5f, ImVec2(a.x + px(36.0f), a.y + px(15.0f)), tw, sub, automatic ? trap::eloVerdict(fit) : t->tagline);
+        if (automatic && putHot) ImGui::SetTooltip("%s", trap::eloReason(*t, cfg.trapElo));
         const ImVec2 ws = ui::measure(ui::fontSemi(), 14.0f, "İzle");
         ui::drawText(dl, ui::fontSemi(), 14.0f, ImVec2(a.x + lw - watchW + (watchW - ws.x) * 0.5f, a.y + (h - ws.y) * 0.5f),
                      here ? ui::kInk : watchHot ? ui::kIvoryHot : ui::kBoxwood, "İzle");
 
-        if (put && !here) {
+        if (put && automatic && at >= 0) {
+            ed.slot = at; // Just show why; the order belongs to the rating
+        } else if (put && !here) {
             const trap::Trap* old = wheel[static_cast<size_t>(ed.slot)];
             if (at >= 0) {
                 wheel[static_cast<size_t>(at)] = old; // Already on the wheel: the two slices trade places
@@ -1139,15 +1197,16 @@ void HudRenderer::drawWheelSlices(OverlayConfig& cfg, OverlayActions& actions, c
             loadTrapPreview(*t, 0);
         }
     }
-    ImGui::SetCursorScreenPos(p);
-    ImGui::Dummy(ImVec2(full, std::max(by + px(34.0f), ly + static_cast<float>(all.size()) * rowH) - p.y));
+    ImGui::SetCursorScreenPos(origin);
+    ImGui::Dummy(ImVec2(full, std::max(by + px(34.0f), ly + static_cast<float>(all.size()) * rowH) - origin.y));
 }
 
 // Watch a trap move by move, with a sentence for each move.
 void HudRenderer::drawWheelMoves(const OverlayConfig& cfg, float dt, const std::array<void*, 12>& pieceTextures) {
     TrapEditor& ed = trapEditor_;
     const char side = ed.side == 1 ? 'b' : 'w';
-    const auto wheel = trap::wheelTraps(ed.side == 1 ? cfg.trapWheelBlack : cfg.trapWheelWhite, side);
+    const auto wheel = trap::activeWheel(ed.side == 1 ? cfg.trapWheelBlack : cfg.trapWheelWhite,
+                                         ed.side == 1 ? cfg.trapAutoBlack : cfg.trapAutoWhite, cfg.trapElo, side);
     const auto all = trap::trapsFor(side);
     if (!ed.shown || ed.shown->side != side) loadTrapPreview(*wheel[static_cast<size_t>(std::clamp(ed.slot, 0, static_cast<int>(wheel.size()) - 1))], 0);
 

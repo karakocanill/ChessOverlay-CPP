@@ -58,6 +58,9 @@ struct OverlayConfig {
     int trapTriggerVk = 4; // VK_MBUTTON
     std::string trapWheelWhite; // Comma separated trap ids, empty = default set
     std::string trapWheelBlack;
+    int trapElo = 1000;          // The user's rating for the automatic wheel
+    int trapAutoWhite = 0;       // Slices filled by rating, 0 = own list above
+    int trapAutoBlack = 0;
     int trapHoldMs = 180;        // How long the trigger is held before the wheel opens
     float trapWheelSize = 1.0f;  // 0.7..1.4
     float trapWheelDim = 0.36f;  // Darkness of the screen behind the wheel, 0..0.8
@@ -329,6 +332,8 @@ private:
         int tab = 0;
         int side = 0; // 0 white, 1 black
         int slot = 0; // Selected slice
+        char eloBuf[8] = "";
+        bool eloTyping = false;
         std::vector<const trap::Trap*> parked[2]; // Cut off by a smaller wheel, back first when it grows
         int speed = 1;
         int scrolledStep = -1;

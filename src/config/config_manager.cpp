@@ -1,4 +1,5 @@
 #include "config/config_manager.h"
+#include "analysis/trap_elo.h"
 #include "input/hold_trigger.h"
 
 #include <algorithm>
@@ -76,6 +77,9 @@ bool ConfigManager::saveToFile(const std::string& path, const OverlayConfig& cfg
     out << "trapWheel=" << (cfg.trapWheel ? 1 : 0) << "\n";
     out << "trapWheelWhite=" << cfg.trapWheelWhite << "\n";
     out << "trapWheelBlack=" << cfg.trapWheelBlack << "\n";
+    out << "trapElo=" << cfg.trapElo << "\n";
+    out << "trapAutoWhite=" << cfg.trapAutoWhite << "\n";
+    out << "trapAutoBlack=" << cfg.trapAutoBlack << "\n";
     out << "trapHoldMs=" << cfg.trapHoldMs << "\n";
     out << "trapWheelSize=" << cfg.trapWheelSize << "\n";
     out << "trapWheelDim=" << cfg.trapWheelDim << "\n";
@@ -121,6 +125,9 @@ bool ConfigManager::loadFromFile(const std::string& path, OverlayConfig& cfg) co
             else if (key == "trapWheel") cfg.trapWheel = (std::stoi(val) != 0);
             else if (key == "trapWheelWhite") cfg.trapWheelWhite = trap::wheelIds(trap::wheelTraps(val, 'w'));
             else if (key == "trapWheelBlack") cfg.trapWheelBlack = trap::wheelIds(trap::wheelTraps(val, 'b'));
+            else if (key == "trapElo") cfg.trapElo = std::clamp(std::stoi(val), trap::kMinElo, trap::kMaxElo);
+            else if (key == "trapAutoWhite") cfg.trapAutoWhite = trap::cleanAutoCount(std::stoi(val));
+            else if (key == "trapAutoBlack") cfg.trapAutoBlack = trap::cleanAutoCount(std::stoi(val));
             else if (key == "trapHoldMs") cfg.trapHoldMs = std::clamp(std::stoi(val), 100, 600);
             else if (key == "trapWheelSize") cfg.trapWheelSize = std::clamp(std::stof(val), 0.7f, 1.4f);
             else if (key == "trapWheelDim") cfg.trapWheelDim = std::clamp(std::stof(val), 0.0f, 0.8f);
