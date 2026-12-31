@@ -48,7 +48,8 @@ RGBf medianColor(std::vector<RGBf> vals) {
     return {rs[mid], gs[mid], bs[mid]};
 }
 
-float evaluateCheckerboard(const FrameBGRA& frame, int x0, int y0, int size) {
+float evaluateCheckerboard(const FrameBGRA& frame, int x0, int y0, int size, bool* outHasOutside = nullptr) {
+    if (outHasOutside) *outHasOutside = false;
     if (x0 < 0 || y0 < 0 || size < 160 || x0 + size > frame.width || y0 + size > frame.height) {
         return 0.0f;
     }
@@ -156,6 +157,7 @@ float evaluateCheckerboard(const FrameBGRA& frame, int x0, int y0, int size) {
         checkOutsideEdge(x0 + o1, y0 - sqI + o1, sqI, 0, 1) ||
         checkOutsideEdge(x0 + o1, y0 + size + o1, sqI, 0, 8)) {
         outsidePenalty = 600.0f;
+        if (outHasOutside) *outHasOutside = true;
     }
 
     float avgErr = inlierErr / std::max(1, inliers);
@@ -164,90 +166,532 @@ float evaluateCheckerboard(const FrameBGRA& frame, int x0, int y0, int size) {
     return std::max(0.0f, score);
 }
 
-// Measures full-resolution X-corner alignment across all 49 internal grid intersections.
-float xCornerGridEnergy(const FrameBGRA& frame, int x0, int y0, int size) {
-    if (x0 < 8 || y0 < 8 || x0 + size + 8 >= frame.width || y0 + size + 8 >= frame.height) {
-        return 0.0f;
-    }
-    float total = 0.0f;
-    for (int j = 1; j <= 7; ++j) {
-        int cy = y0 + (size * j) / 8;
-        for (int i = 1; i <= 7; ++i) {
-            int cx = x0 + (size * i) / 8;
-            // Tight d=1..2 span across the exact pixel boundary gives 1-px precision
-            RGBf tl = samplePixelRGB(frame, cx - 1, cy - 1);
-            RGBf tr = samplePixelRGB(frame, cx,     cy - 1);
-            RGBf bl = samplePixelRGB(frame, cx - 1, cy);
-            RGBf br = samplePixelRGB(frame, cx,     cy);
+// Estimates the two alternating square colors from flat interior samples inside the rough board.
+bool estimateBoardColors(const FrameBGRA& frame, int rx, int ry, int rsize, RGBf& outColA, RGBf& outColB) {
+    if (frame.empty() || frame.width < 16 || frame.height < 16 || rsize < 80) return false;
+    const int inset = std::max(4, rsize / 10);
+    const int x0 = std::clamp(rx + inset, 2, frame.width - 3);
+    const int y0 = std::clamp(ry + inset, 2, frame.height - 3);
+    const int x1 = std::clamp(rx + rsize - inset, 2, frame.width - 3);
+    const int y1 = std::clamp(ry + rsize - inset, 2, frame.height - 3);
+    if (x1 - x0 < 32 || y1 - y0 < 32) return false;
 
-            float s1 = colorDist(tl, br);
-            float s2 = colorDist(tr, bl);
-            float cross = std::min(std::min(colorDist(tl, tr), colorDist(tl, bl)),
-                                   std::min(colorDist(br, tr), colorDist(br, bl)));
-            if (cross > 14.0f && s1 < cross * 0.55f && s2 < cross * 0.55f) {
-                total += (cross - 0.5f * (s1 + s2)) * 2.0f;
+    struct Cluster {
+        double r = 0.0, g = 0.0, b = 0.0;
+        int count = 0;
+        RGBf mean() const {
+            const double inv = 1.0 / std::max(1, count);
+            return {static_cast<float>(r * inv), static_cast<float>(g * inv), static_cast<float>(b * inv)};
+        }
+    };
+    std::vector<Cluster> clusters;
+    clusters.reserve(32);
+
+    const int w = frame.width;
+    const uint8_t* data = frame.data.data();
+    auto pxAt = [&](int x, int y) -> RGBf {
+        const size_t idx = (static_cast<size_t>(y) * w + x) * 4;
+        return {static_cast<float>(data[idx + 2]), static_cast<float>(data[idx + 1]), static_cast<float>(data[idx + 0])};
+    };
+
+    auto addSample = [&](const RGBf& c) {
+        int bestIdx = -1;
+        float bestD = 12.0f;
+        for (size_t i = 0; i < clusters.size(); ++i) {
+            const float d = colorDist(c, clusters[i].mean());
+            if (d < bestD) {
+                bestD = d;
+                bestIdx = static_cast<int>(i);
             }
+        }
+        if (bestIdx >= 0) {
+            clusters[bestIdx].r += c.r;
+            clusters[bestIdx].g += c.g;
+            clusters[bestIdx].b += c.b;
+            ++clusters[bestIdx].count;
+        } else if (clusters.size() < 32) {
+            clusters.push_back({c.r, c.g, c.b, 1});
+        }
+    };
 
-            // Wider d=4 span for tolerance against 1-2px anti-aliased grid borders
-            RGBf wtl = samplePixelRGB(frame, cx - 4, cy - 4);
-            RGBf wtr = samplePixelRGB(frame, cx + 3, cy - 4);
-            RGBf wbl = samplePixelRGB(frame, cx - 4, cy + 3);
-            RGBf wbr = samplePixelRGB(frame, cx + 3, cy + 3);
-            float ws1 = colorDist(wtl, wbr);
-            float ws2 = colorDist(wtr, wbl);
-            float wcross = std::min(std::min(colorDist(wtl, wtr), colorDist(wtl, wbl)),
-                                    std::min(colorDist(wbr, wtr), colorDist(wbr, wbl)));
-            if (wcross > 16.0f && ws1 < wcross * 0.55f && ws2 < wcross * 0.55f) {
-                total += (wcross - 0.5f * (ws1 + ws2));
+    constexpr int kGrid = 22;
+    int flatCount = 0;
+    for (int gy = 0; gy < kGrid; ++gy) {
+        const int y = y0 + (gy * (y1 - y0)) / (kGrid - 1);
+        for (int gx = 0; gx < kGrid; ++gx) {
+            const int x = x0 + (gx * (x1 - x0)) / (kGrid - 1);
+            const RGBf c = pxAt(x, y);
+            if (colorDist(c, pxAt(x + 2, y)) < 12.0f && colorDist(c, pxAt(x, y + 2)) < 12.0f) {
+                addSample(c);
+                ++flatCount;
             }
         }
     }
-    return total;
+
+    if (flatCount >= 40 && clusters.size() >= 2) {
+        std::sort(clusters.begin(), clusters.end(), [](const Cluster& a, const Cluster& b) {
+            return a.count > b.count;
+        });
+        outColA = clusters[0].mean();
+        const int minSecond = std::max(10, clusters[0].count / 5);
+        for (size_t i = 1; i < clusters.size(); ++i) {
+            if (clusters[i].count < minSecond) break;
+            const RGBf cand = clusters[i].mean();
+            if (colorDist(outColA, cand) >= 15.0f) {
+                outColB = cand;
+                return true;
+            }
+        }
+    }
+
+    // Fallback for heavily textured boards: take per-parity medians from rough square corners
+    std::vector<RGBf> groupA, groupB;
+    groupA.reserve(32);
+    groupB.reserve(32);
+    const float sq = static_cast<float>(rsize) / 8.0f;
+    const int o1 = std::max(2, static_cast<int>(sq * 0.12f));
+    const int o2 = std::max(o1 + 1, static_cast<int>(sq * 0.88f));
+    for (int r = 0; r < 8; ++r) {
+        for (int c = 0; c < 8; ++c) {
+            const int sx = rx + static_cast<int>(c * sq);
+            const int sy = ry + static_cast<int>(r * sq);
+            const RGBf c0 = samplePixelRGB(frame, sx + o1, sy + o1);
+            const RGBf c1 = samplePixelRGB(frame, sx + o2, sy + o1);
+            const RGBf c2 = samplePixelRGB(frame, sx + o1, sy + o2);
+            const RGBf c3 = samplePixelRGB(frame, sx + o2, sy + o2);
+            const RGBf avg{
+                (c0.r + c1.r + c2.r + c3.r) * 0.25f,
+                (c0.g + c1.g + c2.g + c3.g) * 0.25f,
+                (c0.b + c1.b + c2.b + c3.b) * 0.25f
+            };
+            if (((r + c) & 1) == 0) groupA.push_back(avg);
+            else groupB.push_back(avg);
+        }
+    }
+    outColA = medianColor(groupA);
+    outColB = medianColor(groupB);
+    return colorDist(outColA, outColB) >= 15.0f;
 }
 
-BoardRect refineBoardRect(const FrameBGRA& frame, int x0, int y0, int size, int searchRadius) {
-    int bx = x0, by = y0, bsz = size;
-    float bestE = -1.0f;
+struct Peak1D {
+    double pos = 0.0;
+    float strength = 0.0f;
+};
 
-    auto searchStage = [&](int cx, int cy, int csz, int rad, int step) {
-        for (int dsz = -rad; dsz <= rad; dsz += step) {
-            int sz = csz + dsz;
-            if (sz < 160) continue;
-            for (int dx = -rad; dx <= rad; dx += step) {
-                int tx = cx + dx;
-                if (tx < 0 || tx + sz > frame.width) continue;
-                for (int dy = -rad; dy <= rad; dy += step) {
-                    int ty = cy + dy;
-                    if (ty < 0 || ty + sz > frame.height) continue;
-                    float e = xCornerGridEnergy(frame, tx, ty, sz);
-                    if (e > bestE) {
-                        bestE = e;
-                        bx = tx;
-                        by = ty;
-                        bsz = sz;
-                    }
+std::vector<Peak1D> extractPeaks1D(const std::vector<float>& prof, int baseCoord, double approxSq) {
+    std::vector<Peak1D> out;
+    const int n = static_cast<int>(prof.size());
+    if (n < 16) return out;
+
+    float maxVal = 0.0f;
+    for (float v : prof) {
+        if (v > maxVal) maxVal = v;
+    }
+    if (maxVal < 24.0f) return out;
+
+    const float minPeak = std::max(16.0f, maxVal * 0.18f);
+    std::vector<int> cands;
+    cands.reserve(64);
+    for (int i = 1; i < n - 1; ++i) {
+        const float v = prof[i];
+        if (v >= minPeak && v >= prof[i - 1] && v >= prof[i + 1]) {
+            cands.push_back(i);
+        }
+    }
+    std::sort(cands.begin(), cands.end(), [&](int a, int b) {
+        return prof[a] > prof[b];
+    });
+
+    const int minSep = std::max(8, static_cast<int>(approxSq * 0.45));
+    std::vector<int> kept;
+    kept.reserve(16);
+    for (int idx : cands) {
+        bool near = false;
+        for (int k : kept) {
+            if (std::abs(idx - k) < minSep) {
+                near = true;
+                break;
+            }
+        }
+        if (!near) {
+            kept.push_back(idx);
+            if (kept.size() >= 16) break;
+        }
+    }
+
+    for (int idx : kept) {
+        const float thresh = prof[idx] * 0.20f;
+        double wSum = 0.0;
+        double xSum = 0.0;
+        for (int d = -2; d <= 2; ++d) {
+            const int j = idx + d;
+            if (j >= 0 && j < n && prof[j] >= thresh) {
+                wSum += prof[j];
+                xSum += static_cast<double>(baseCoord + j) * prof[j];
+            }
+        }
+        const double pos = (wSum > 0.0) ? (xSum / wSum) : static_cast<double>(baseCoord + idx);
+        out.push_back({pos, prof[idx]});
+    }
+
+    std::sort(out.begin(), out.end(), [](const Peak1D& a, const Peak1D& b) {
+        return a.pos < b.pos;
+    });
+    return out;
+}
+
+bool estimateSquareSize(const std::vector<Peak1D>& px, const std::vector<Peak1D>& py,
+                        double approxSq, double minSq, double maxSq, double& outSq) {
+    std::vector<double> votes;
+    votes.reserve(32);
+
+    auto collect = [&](const std::vector<Peak1D>& pts) {
+        for (size_t i = 0; i < pts.size(); ++i) {
+            for (size_t j = i + 1; j < pts.size() && j <= i + 2; ++j) {
+                const double diff = pts[j].pos - pts[i].pos;
+                if (diff >= minSq && diff <= maxSq) {
+                    votes.push_back(diff);
+                    break;
+                }
+                if (j == i + 1 && diff >= 2.0 * minSq && diff <= 2.0 * maxSq) {
+                    votes.push_back(diff * 0.5);
+                    break;
                 }
             }
         }
     };
+    collect(px);
+    collect(py);
+    if (votes.size() < 4) return false;
 
-    if (searchRadius >= 20) {
-        searchStage(x0, y0, size, searchRadius, 4);
-        searchStage(bx, by, bsz, 4, 2);
-        searchStage(bx, by, bsz, 2, 1);
-    } else if (searchRadius > 8) {
-        searchStage(x0, y0, size, searchRadius, 2);
-        searchStage(bx, by, bsz, 2, 1);
-    } else {
-        searchStage(x0, y0, size, searchRadius, 1);
+    int bestCount = 0;
+    double bestApproxDiff = 1e9;
+    std::vector<double> bestCluster;
+    for (double v : votes) {
+        std::vector<double> cl;
+        for (double u : votes) {
+            if (std::abs(u - v) <= 1.6) cl.push_back(u);
+        }
+        const int cnt = static_cast<int>(cl.size());
+        const double dApprox = std::abs(v - approxSq);
+        if (cnt > bestCount || (cnt == bestCount && dApprox < bestApproxDiff)) {
+            bestCount = cnt;
+            bestApproxDiff = dApprox;
+            bestCluster = std::move(cl);
+        }
+    }
+    if (bestCount < 4) return false;
+
+    std::sort(bestCluster.begin(), bestCluster.end());
+    outSq = bestCluster[bestCluster.size() / 2];
+    return outSq >= minSq && outSq <= maxSq;
+}
+
+struct MatchedLine {
+    int idx = 0; // 1..7
+    double pos = 0.0;
+    float strength = 0.0f;
+};
+
+std::vector<MatchedLine> assignAxisLines(const std::vector<Peak1D>& peaks, double sq,
+                                         double roughOrigin, double maxOriginShift, double lineTol) {
+    std::vector<MatchedLine> bestLines;
+    int bestHits = 0;
+    double bestScore = -1e18;
+
+    for (const auto& anchor : peaks) {
+        for (int aIdx = 1; aIdx <= 7; ++aIdx) {
+            const double candOrigin = anchor.pos - aIdx * sq;
+            if (std::abs(candOrigin - roughOrigin) > maxOriginShift) continue;
+
+            std::vector<MatchedLine> cur;
+            cur.reserve(7);
+            double strengthSum = 0.0;
+            double errSum = 0.0;
+            for (int idx = 1; idx <= 7; ++idx) {
+                const double expected = candOrigin + idx * sq;
+                int bestP = -1;
+                double bestD = lineTol;
+                for (size_t pi = 0; pi < peaks.size(); ++pi) {
+                    const double d = std::abs(peaks[pi].pos - expected);
+                    if (d <= bestD) {
+                        bestD = d;
+                        bestP = static_cast<int>(pi);
+                    }
+                }
+                if (bestP >= 0) {
+                    cur.push_back({idx, peaks[bestP].pos, peaks[bestP].strength});
+                    strengthSum += peaks[bestP].strength;
+                    errSum += bestD;
+                }
+            }
+
+            const int hits = static_cast<int>(cur.size());
+            const double score = strengthSum - 2.0 * errSum - 0.5 * std::abs(candOrigin - roughOrigin);
+            if (hits > bestHits || (hits == bestHits && score > bestScore)) {
+                bestHits = hits;
+                bestScore = score;
+                bestLines = std::move(cur);
+            }
+        }
+    }
+    return bestLines;
+}
+
+bool solveJointOLS(const std::vector<MatchedLine>& xs, const std::vector<MatchedLine>& ys,
+                   double& outX0, double& outY0, double& outSq,
+                   double& outSx, double& outSy, double& outRms, double& outMaxRes) {
+    if (xs.size() < 4 || ys.size() < 4) return false;
+    double meanIx = 0.0, meanX = 0.0;
+    for (const auto& l : xs) {
+        meanIx += l.idx;
+        meanX += l.pos;
+    }
+    meanIx /= static_cast<double>(xs.size());
+    meanX /= static_cast<double>(xs.size());
+
+    double meanIy = 0.0, meanY = 0.0;
+    for (const auto& l : ys) {
+        meanIy += l.idx;
+        meanY += l.pos;
+    }
+    meanIy /= static_cast<double>(ys.size());
+    meanY /= static_cast<double>(ys.size());
+
+    double numX = 0.0, denX = 0.0;
+    for (const auto& l : xs) {
+        const double di = l.idx - meanIx;
+        numX += di * (l.pos - meanX);
+        denX += di * di;
+    }
+    double numY = 0.0, denY = 0.0;
+    for (const auto& l : ys) {
+        const double di = l.idx - meanIy;
+        numY += di * (l.pos - meanY);
+        denY += di * di;
+    }
+    if (denX < 2.0 || denY < 2.0) return false;
+
+    outSx = numX / denX;
+    outSy = numY / denY;
+    outSq = (numX + numY) / (denX + denY);
+    outX0 = meanX - outSq * meanIx;
+    outY0 = meanY - outSq * meanIy;
+
+    double sqErr = 0.0;
+    double maxRes = 0.0;
+    for (const auto& l : xs) {
+        const double e = std::abs(outX0 + l.idx * outSq - l.pos);
+        sqErr += e * e;
+        maxRes = std::max(maxRes, e);
+    }
+    for (const auto& l : ys) {
+        const double e = std::abs(outY0 + l.idx * outSq - l.pos);
+        sqErr += e * e;
+        maxRes = std::max(maxRes, e);
+    }
+    outRms = std::sqrt(sqErr / static_cast<double>(xs.size() + ys.size()));
+    outMaxRes = maxRes;
+    return true;
+}
+
+// Fits the exact 8x8 grid from full-resolution light/dark transitions on both axes using joint least squares.
+BoardRect fitBoardGrid(const FrameBGRA& frame, int rx, int ry, int rsize,
+                       int maxShiftPx, int maxSizeDeltaPx, bool forRealign) {
+    BoardRect out;
+    if (frame.empty() || frame.width < 160 || frame.height < 160 || rsize < 160) return out;
+    if (rx + rsize <= 0 || ry + rsize <= 0 || rx >= frame.width || ry >= frame.height) return out;
+
+    RGBf colA, colB;
+    if (!estimateBoardColors(frame, rx, ry, rsize, colA, colB)) return out;
+
+    const float contrast = colorDist(colA, colB);
+    if (contrast < 15.0f) return out;
+    const float tol = std::clamp(contrast * 0.32f, 8.0f, 30.0f);
+    const int tolSq = static_cast<int>(tol * tol);
+    const int aR = static_cast<int>(std::lround(colA.r));
+    const int aG = static_cast<int>(std::lround(colA.g));
+    const int aB = static_cast<int>(std::lround(colA.b));
+    const int bR = static_cast<int>(std::lround(colB.r));
+    const int bG = static_cast<int>(std::lround(colB.g));
+    const int bB = static_cast<int>(std::lround(colB.b));
+
+    auto classifyPtr = [&](const uint8_t* p) -> uint8_t {
+        const int r = p[2], g = p[1], b = p[0];
+        const int dRa = r - aR, dGa = g - aG, dBa = b - aB;
+        const int dA = dRa * dRa + dGa * dGa + dBa * dBa;
+        const int dRb = r - bR, dGb = g - bG, dBb = b - bB;
+        const int dB = dRb * dRb + dGb * dGb + dBb * dBb;
+        if (dA <= tolSq && dA < dB) return 1;
+        if (dB <= tolSq && dB < dA) return 2;
+        return 0;
+    };
+
+    const int xMin = std::clamp(rx - maxShiftPx, 2, frame.width - 2);
+    const int xMax = std::clamp(rx + rsize + maxShiftPx, 2, frame.width - 2);
+    const int yMin = std::clamp(ry - maxShiftPx, 2, frame.height - 2);
+    const int yMax = std::clamp(ry + rsize + maxShiftPx, 2, frame.height - 2);
+    if (xMax - xMin < 80 || yMax - yMin < 80) return out;
+
+    const int xLen = xMax - xMin + 1;
+    const int yLen = yMax - yMin + 1;
+
+    constexpr int kAxisSamples = 128;
+    const int yInset = std::max(4, rsize / 12);
+    const int yS0 = std::clamp(ry + yInset, 0, frame.height - 1);
+    const int yS1 = std::clamp(ry + rsize - yInset, 0, frame.height - 1);
+    const int xInset = std::max(4, rsize / 12);
+    const int xS0 = std::clamp(rx + xInset, 0, frame.width - 1);
+    const int xS1 = std::clamp(rx + rsize - xInset, 0, frame.width - 1);
+    if (yS1 - yS0 < 32 || xS1 - xS0 < 32) return out;
+
+    // 1-D vertical-line profile: count rows where colA and colB swap across each column x
+    std::vector<int> abX(static_cast<size_t>(xLen), 0);
+    std::vector<int> baX(static_cast<size_t>(xLen), 0);
+    std::vector<uint8_t> rowCls(static_cast<size_t>(xLen + 3), 0);
+    const uint8_t* img = frame.data.data();
+    const size_t stride = static_cast<size_t>(frame.width) * 4;
+
+    for (int s = 0; s < kAxisSamples; ++s) {
+        const int y = yS0 + (s * (yS1 - yS0)) / (kAxisSamples - 1);
+        const uint8_t* row = img + static_cast<size_t>(y) * stride + static_cast<size_t>(xMin - 2) * 4;
+        for (int k = 0; k < xLen + 3; ++k) {
+            rowCls[k] = classifyPtr(row + static_cast<size_t>(k) * 4);
+        }
+        for (int i = 0; i < xLen; ++i) {
+            const uint8_t cL = rowCls[i + 1];
+            const uint8_t cR = rowCls[i + 2];
+            if (cL == 1 && cR == 2) abX[i] += 2;
+            else if (cL == 2 && cR == 1) baX[i] += 2;
+
+            const uint8_t wL = rowCls[i];
+            const uint8_t wR = rowCls[i + 3];
+            if (wL == 1 && wR == 2) abX[i] += 1;
+            else if (wL == 2 && wR == 1) baX[i] += 1;
+        }
     }
 
-    BoardRect out;
-    out.x = bx;
-    out.y = by;
-    out.size = bsz;
-    float cb = evaluateCheckerboard(frame, bx, by, bsz);
-    out.valid = (cb > 0.0f);
+    std::vector<float> profX(static_cast<size_t>(xLen), 0.0f);
+    for (int i = 0; i < xLen; ++i) {
+        profX[i] = static_cast<float>(2 * std::min(abX[i], baX[i]));
+    }
+
+    // 1-D horizontal-line profile: scan forward row-by-row with a 4-row ring buffer for cache locality
+    std::array<int, kAxisSamples> sampleXs{};
+    for (int s = 0; s < kAxisSamples; ++s) {
+        sampleXs[s] = xS0 + (s * (xS1 - xS0)) / (kAxisSamples - 1);
+    }
+    std::vector<float> profY(static_cast<size_t>(yLen), 0.0f);
+    std::array<std::array<uint8_t, kAxisSamples>, 4> ring{};
+
+    for (int k = 0; k < yLen + 3; ++k) {
+        const int y = yMin - 2 + k;
+        const uint8_t* row = img + static_cast<size_t>(y) * stride;
+        auto& dst = ring[k & 3];
+        for (int s = 0; s < kAxisSamples; ++s) {
+            dst[s] = classifyPtr(row + static_cast<size_t>(sampleXs[s]) * 4);
+        }
+        if (k >= 3) {
+            const auto& r0 = ring[(k - 3) & 3];
+            const auto& r1 = ring[(k - 2) & 3];
+            const auto& r2 = ring[(k - 1) & 3];
+            const auto& r3 = ring[k & 3];
+            int ab = 0, ba = 0;
+            for (int s = 0; s < kAxisSamples; ++s) {
+                if (r1[s] == 1 && r2[s] == 2) ab += 2;
+                else if (r1[s] == 2 && r2[s] == 1) ba += 2;
+                if (r0[s] == 1 && r3[s] == 2) ab += 1;
+                else if (r0[s] == 2 && r3[s] == 1) ba += 1;
+            }
+            profY[k - 3] = static_cast<float>(2 * std::min(ab, ba));
+        }
+    }
+
+    const double approxSq = static_cast<double>(rsize) / 8.0;
+    const auto peaksX = extractPeaks1D(profX, xMin, approxSq);
+    const auto peaksY = extractPeaks1D(profY, yMin, approxSq);
+    if (peaksX.size() < 5 || peaksY.size() < 5) return out;
+
+    const double minSq = std::max(20.0, static_cast<double>(rsize - maxSizeDeltaPx) / 8.0);
+    const double maxSq = static_cast<double>(rsize + maxSizeDeltaPx) / 8.0;
+    double sq0 = approxSq;
+    if (!estimateSquareSize(peaksX, peaksY, approxSq, minSq, maxSq, sq0)) return out;
+
+    const double lineTol = std::clamp(sq0 * 0.045, 2.5, 4.5);
+    auto linesX = assignAxisLines(peaksX, sq0, static_cast<double>(rx), static_cast<double>(maxShiftPx), lineTol);
+    auto linesY = assignAxisLines(peaksY, sq0, static_cast<double>(ry), static_cast<double>(maxShiftPx), lineTol);
+    if (linesX.size() < 5 || linesY.size() < 5) return out;
+
+    double x0 = 0.0, y0 = 0.0, sq = 0.0, sx = 0.0, sy = 0.0, rms = 0.0, maxRes = 0.0;
+    if (!solveJointOLS(linesX, linesY, x0, y0, sq, sx, sy, rms, maxRes)) return out;
+
+    // Tight second pass to drop any marginal line and re-solve
+    auto rematch = [](const std::vector<Peak1D>& peaks, double origin, double step, double tolPx) {
+        std::vector<MatchedLine> matched;
+        matched.reserve(7);
+        for (int idx = 1; idx <= 7; ++idx) {
+            const double expected = origin + idx * step;
+            int bestP = -1;
+            double bestD = tolPx;
+            for (size_t pi = 0; pi < peaks.size(); ++pi) {
+                const double d = std::abs(peaks[pi].pos - expected);
+                if (d <= bestD) {
+                    bestD = d;
+                    bestP = static_cast<int>(pi);
+                }
+            }
+            if (bestP >= 0) matched.push_back({idx, peaks[bestP].pos, peaks[bestP].strength});
+        }
+        return matched;
+    };
+    linesX = rematch(peaksX, x0, sq, 2.5);
+    linesY = rematch(peaksY, y0, sq, 2.5);
+    if (linesX.size() < 5 || linesY.size() < 5) return out;
+    if (!solveJointOLS(linesX, linesY, x0, y0, sq, sx, sy, rms, maxRes)) return out;
+
+    const int totalLines = static_cast<int>(linesX.size() + linesY.size());
+    const int minTotal = forRealign ? 11 : 10;
+    const double maxRms = forRealign ? 1.2 : 1.5;
+    const double maxPeakRes = forRealign ? 2.2 : 2.5;
+    const double maxAxisDiff = forRealign ? 1.5 : 2.0;
+    if (totalLines < minTotal || rms > maxRms || maxRes > maxPeakRes || std::abs(sx - sy) > maxAxisDiff) {
+        return out;
+    }
+
+    const double fittedSize = 8.0 * sq;
+    if (fittedSize < 160.0) return out;
+
+    int fx = 0, fy = 0, fsz = 0;
+    if (forRealign) {
+        // Hysteresis prevents 1-px back-and-forth flicker when an edge lies near .5 px
+        auto snapHyst = [](int cur, double fitted) -> int {
+            return (std::abs(fitted - static_cast<double>(cur)) >= 0.70)
+                ? static_cast<int>(std::lround(fitted))
+                : cur;
+        };
+        fx = snapHyst(rx, x0);
+        fy = snapHyst(ry, y0);
+        fsz = snapHyst(rsize, fittedSize);
+    } else {
+        fx = static_cast<int>(std::lround(x0));
+        fy = static_cast<int>(std::lround(y0));
+        fsz = static_cast<int>(std::lround(fittedSize));
+    }
+
+    if (fsz < 160 || fx < 0 || fy < 0 || fx + fsz > frame.width || fy + fsz > frame.height) {
+        return out;
+    }
+
+    bool hasOutside = false;
+    const float cb = evaluateCheckerboard(frame, fx, fy, fsz, &hasOutside);
+    if (cb <= 0.0f || hasOutside) {
+        return out;
+    }
+
+    out.x = fx;
+    out.y = fy;
+    out.size = fsz;
+    out.valid = true;
     out.confidence = cb;
     return out;
 }
@@ -365,7 +809,7 @@ void findCandidatesAtScale(const FrameBGRA& frame, int ds, int minPlayableSize, 
     }
 
     const int minS = std::max(8, (minPlayableSize / 8) / ds);
-    const int maxS = std::min(dW, dH) / 8;
+    const int maxS = (std::min(dW, dH) + 7) / 8;
     if (maxS < minS) return;
 
     // Build spacing histogram between aligned pairs
@@ -413,7 +857,7 @@ void findCandidatesAtScale(const FrameBGRA& frame, int ds, int minPlayableSize, 
             std::vector<GridHit> hits;
             hits.reserve(64);
 
-            int tol = std::max(2, S / 12);
+            int tol = std::max(3, S / 10);
             for (const auto& p : pts) {
                 int rx = p.x - ax;
                 int ry = p.y - ay;
@@ -458,8 +902,11 @@ void findCandidatesAtScale(const FrameBGRA& frame, int ds, int minPlayableSize, 
                 int fullX = (xFirst - S) * ds;
                 int fullY = (yFirst - S) * ds;
                 int fullSize = 8 * S * ds;
-                if (fullSize >= minPlayableSize && fullX >= 0 && fullY >= 0 &&
-                    fullX + fullSize <= frame.width && fullY + fullSize <= frame.height) {
+                const int edgeTol = 4 * ds;
+                if (fullSize >= minPlayableSize &&
+                    fullX >= -edgeTol && fullY >= -edgeTol &&
+                    fullX + fullSize <= frame.width + edgeTol &&
+                    fullY + fullSize <= frame.height + edgeTol) {
                     outCandidates.push_back({fullX, fullY, fullSize, static_cast<float>(bestWinHits)});
                 }
             }
@@ -510,8 +957,11 @@ BoardRect BoardDetector::detect(const FrameBGRA& frame) const {
                 int tx = c.x + shifts[s][0];
                 int ty = c.y + shifts[s][1];
                 float sc = evaluateCheckerboard(frame, tx, ty, c.size);
-                if (sc <= 0.0f && s == 0) {
-                    BoardRect nudged = refineBoardRect(frame, tx, ty, c.size, 6);
+                if (sc <= 0.0f && s == 0 && idx < 4) {
+                    const double rSq = static_cast<double>(c.size) / 8.0;
+                    const int maxShift = std::min(std::max(36, c.size / 14), static_cast<int>(rSq * 0.58));
+                    const int maxSizeDelta = std::max(40, c.size / 10);
+                    BoardRect nudged = fitBoardGrid(frame, tx, ty, c.size, maxShift, maxSizeDelta, false);
                     if (nudged.valid && nudged.confidence > outBestScore) {
                         outBestScore = nudged.confidence;
                         outWinner = {nudged.x, nudged.y, nudged.size, c.latticeScore};
@@ -527,37 +977,51 @@ BoardRect BoardDetector::detect(const FrameBGRA& frame) const {
         return foundAny;
     };
 
-    float bestScore = 0.0f;
-    CandidateRect winner{};
-    bool found = false;
+    float fallbackScore = 0.0f;
+    CandidateRect fallbackWinner{};
+    bool hasFallback = false;
 
-    if (frame.width >= 1600) {
-        std::vector<CandidateRect> cands4;
-        cands4.reserve(128);
-        findCandidatesAtScale(frame, 4, minPlayableSize, cands4);
-        found = evaluateCandidates(cands4, bestScore, winner);
-    }
-    if (!found) {
-        std::vector<CandidateRect> cands2;
-        cands2.reserve(128);
-        findCandidatesAtScale(frame, 2, minPlayableSize, cands2);
-        found = evaluateCandidates(cands2, bestScore, winner);
-    }
+    auto tryScale = [&](int ds, BoardRect& outFitted) -> bool {
+        std::vector<CandidateRect> cands;
+        cands.reserve(128);
+        findCandidatesAtScale(frame, ds, minPlayableSize, cands);
+        float sc = 0.0f;
+        CandidateRect win{};
+        if (!evaluateCandidates(cands, sc, win)) return false;
 
-    if (!found) {
-        return best;
-    }
+        if (sc > fallbackScore) {
+            fallbackScore = sc;
+            fallbackWinner = win;
+            hasFallback = true;
+        }
+        const double rSq = static_cast<double>(win.size) / 8.0;
+        const int maxShift = std::min(std::max(36, win.size / 14), static_cast<int>(rSq * 0.58));
+        const int maxSizeDelta = std::max(40, win.size / 10);
+        BoardRect fitted = fitBoardGrid(frame, win.x, win.y, win.size, maxShift, maxSizeDelta, false);
+        if (fitted.valid) {
+            outFitted = fitted;
+            return true;
+        }
+        return false;
+    };
 
-    BoardRect refined = refineBoardRect(frame, winner.x, winner.y, winner.size, 6);
-    if (refined.valid) {
+    BoardRect refined;
+    if (frame.width >= 1600 && tryScale(4, refined)) {
+        return refined;
+    }
+    if (tryScale(2, refined)) {
         return refined;
     }
 
-    best.x = winner.x;
-    best.y = winner.y;
-    best.size = winner.size;
+    if (!hasFallback) {
+        return best;
+    }
+
+    best.x = fallbackWinner.x;
+    best.y = fallbackWinner.y;
+    best.size = fallbackWinner.size;
     best.valid = true;
-    best.confidence = bestScore;
+    best.confidence = fallbackScore;
     return best;
 }
 
@@ -566,11 +1030,33 @@ BoardRect BoardDetector::snapToGrid(const FrameBGRA& frame, const BoardRect& rou
         return roughRect;
     }
 
-    BoardRect snapped = refineBoardRect(frame, roughRect.x, roughRect.y, roughRect.size, 32);
+    const double rSq = static_cast<double>(roughRect.size) / 8.0;
+    const int maxShift = std::min(std::max(40, roughRect.size / 10), static_cast<int>(rSq * 0.65));
+    const int maxSizeDelta = std::max(48, roughRect.size / 8);
+    BoardRect snapped = fitBoardGrid(frame, roughRect.x, roughRect.y, roughRect.size, maxShift, maxSizeDelta, false);
     if (snapped.valid) {
         return snapped;
     }
     return roughRect;
+}
+
+bool BoardDetector::realign(const FrameBGRA& frame, BoardRect& rect) const {
+    if (!rect.valid || frame.empty() || rect.size < 160) {
+        return false;
+    }
+
+    const double rSq = static_cast<double>(rect.size) / 8.0;
+    const int maxShift = std::min(std::max(28, rect.size / 16), static_cast<int>(rSq * 0.45));
+    const int maxSizeDelta = std::max(32, rect.size / 10);
+    BoardRect fitted = fitBoardGrid(frame, rect.x, rect.y, rect.size, maxShift, maxSizeDelta, true);
+    if (!fitted.valid) {
+        return false;
+    }
+    if (fitted.x == rect.x && fitted.y == rect.y && fitted.size == rect.size) {
+        return false;
+    }
+    rect = fitted;
+    return true;
 }
 
 bool BoardDetector::isBoardPresent(const FrameBGRA& frame, const BoardRect& rect) {

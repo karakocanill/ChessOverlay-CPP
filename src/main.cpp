@@ -163,8 +163,14 @@ std::string seriousThreat(const AnalysisResult& mine, const AnalysisResult& thei
 }
 
 CaptureRegion boardRegion(const BoardRect& r) {
-    constexpr int kMargin = 4;
+    constexpr int kMargin = 20;
     return {r.x - kMargin, r.y - kMargin, r.size + 2 * kMargin, r.size + 2 * kMargin};
+}
+
+bool sameFrameGeom(const FrameBGRA& a, const FrameBGRA& b) {
+    return !a.empty() && !b.empty() &&
+           a.width == b.width && a.height == b.height &&
+           a.originX == b.originX && a.originY == b.originY;
 }
 
 // Cuts the board out of a full-screen frame, matching what capture() returns for the same region
@@ -582,6 +588,83 @@ int runSelfTest() {
             return 1;
         }
         std::cout << "[PASS] Uncalibrated midgame real-PNG recognition: " << outMid.piecePlacement() << "\n";
+    }
+
+    // 3b. Non-multiple-of-32 board sizes (including 1320) and BoardDetector::realign()
+    {
+        BoardState testPos;
+        BoardState::fromFen("3r1k2/5p2/b1p3n1/1p2R1q1/4B2N/2Q4P/PP3PP1/3R2K1 w - - 0 1", testPos);
+        const std::string neoDir = (fs::path(piecesDir) / "neo").string();
+        BoardDetector det;
+        struct SizeCase { int ox, oy, sq; };
+        const SizeCase cases[] = {
+            {180, 40, 165}, // 1320 px
+            {220, 62, 123}, // 984 px
+            {310, 95,  91}, // 728 px
+            {440, 110, 67}  // 536 px
+        };
+        for (const auto& tc : cases) {
+            const int sz = tc.sq * 8;
+            FrameBGRA f;
+            drawSyntheticBoard(f, 2560, 1440, tc.ox, tc.oy, tc.sq, testPos.board, 3, 4, 3, 6, true, neoDir);
+            const BoardRect r = det.detect(f);
+            const int edgeErr = !r.valid ? 999 : std::max({
+                std::abs(r.x - tc.ox),
+                std::abs(r.y - tc.oy),
+                std::abs((r.x + r.size) - (tc.ox + sz)),
+                std::abs((r.y + r.size) - (tc.oy + sz))
+            });
+            if (edgeErr > 2) {
+                std::cerr << "[FAIL] BoardDetector non-32 size " << sz << " edgeErr=" << edgeErr
+                          << " got=(" << r.x << "," << r.y << "," << r.size << ")\n";
+                return 1;
+            }
+            char recBoard[8][8]{};
+            bool fl = false;
+            if (!bankRec.recognize(f, r, fl, true, recBoard) || fl ||
+                std::memcmp(recBoard, testPos.board, sizeof(recBoard)) != 0) {
+                std::cerr << "[FAIL] Non-32 size " << sz << " had misread square(s).\n";
+                return 1;
+            }
+
+            if (sz == 1320) {
+                BoardRect shifted{tc.ox + 6, tc.oy + 6, sz + 12, true, 1.0f};
+                if (!det.realign(f, shifted) ||
+                    std::abs(shifted.x - tc.ox) > 2 ||
+                    std::abs(shifted.y - tc.oy) > 2 ||
+                    std::abs((shifted.x + shifted.size) - (tc.ox + sz)) > 2 ||
+                    std::abs((shifted.y + shifted.size) - (tc.oy + sz)) > 2) {
+                    std::cerr << "[FAIL] BoardDetector::realign failed to repair shifted/enlarged 1320 rect.\n";
+                    return 1;
+                }
+                BoardRect again = shifted;
+                if (det.realign(f, again) || again.x != shifted.x || again.y != shifted.y || again.size != shifted.size) {
+                    std::cerr << "[FAIL] BoardDetector::realign moved an already aligned rect.\n";
+                    return 1;
+                }
+                BoardRect exact{tc.ox, tc.oy, sz, true, 1.0f};
+                if (det.realign(f, exact) || exact.x != tc.ox || exact.y != tc.oy || exact.size != sz) {
+                    std::cerr << "[FAIL] BoardDetector::realign altered an exact rect.\n";
+                    return 1;
+                }
+                // Verify realign works inside a boardRegion()-cropped frame with originX/originY offset
+                FrameBGRA cropped = f;
+                BoardRect badScreen{tc.ox + 6, tc.oy + 6, sz + 12, true, 1.0f};
+                cropFrame(cropped, boardRegion(badScreen));
+                BoardRect view = badScreen;
+                view.x -= cropped.originX;
+                view.y -= cropped.originY;
+                if (!det.realign(cropped, view) ||
+                    std::abs((view.x + cropped.originX) - tc.ox) > 2 ||
+                    std::abs((view.y + cropped.originY) - tc.oy) > 2 ||
+                    std::abs((view.x + cropped.originX + view.size) - (tc.ox + sz)) > 2 ||
+                    std::abs((view.y + cropped.originY + view.size) - (tc.oy + sz)) > 2) {
+                    std::cerr << "[FAIL] BoardDetector::realign failed on boardRegion()-cropped frame.\n";
+                    return 1;
+                }
+            }
+        }
+        std::cout << "[PASS] Non-multiple-of-32 board detection (536..1320) + realign() checks.\n";
     }
 
     // 4. BoardState Legality Validation Tests
@@ -2882,7 +2965,7 @@ int main(int argc, char** argv) {
                     BoardRect view = lockedRect; // The board inside the captured frame
                     view.x -= frame.originX;
                     view.y -= frame.originY;
-                    double sqDiff = (prevFrame.empty() || prevFrame.width != frame.width || prevFrame.height != frame.height)
+                    double sqDiff = !sameFrameGeom(prevFrame, frame)
                         ? 100.0
                         : PieceRecognizer::maxSquareDiff(prevFrame, frame, view);
 
@@ -2926,7 +3009,7 @@ int main(int argc, char** argv) {
                         if (lbuttonDown) {
                             hadChange = true;
                             stableCount = 0;
-                        } else if (prevFrame.empty() || prevFrame.width != frame.width || prevFrame.height != frame.height) {
+                        } else if (!sameFrameGeom(prevFrame, frame)) {
                             shouldRecognize = true;
                             hadChange = false;
                             stableCount = 0;
@@ -2941,7 +3024,7 @@ int main(int argc, char** argv) {
                                     hadChange = false;
                                     stableCount = 0;
                                 }
-                            } else if (!lastSettledFrame.empty() &&
+                            } else if (sameFrameGeom(lastSettledFrame, frame) &&
                                        PieceRecognizer::maxSquareDiff(lastSettledFrame, frame, view) > 8.5) {
                                 // Catch slow slide animations or missed frame transitions once settled
                                 shouldRecognize = true;
@@ -2965,14 +3048,30 @@ int main(int argc, char** argv) {
                     bool checkPieces = false;
                     if (hasBoardState && !shouldRecognize && !hadChange && !lbuttonDown && loopStart >= auditAt) {
                         auditAt = loopStart + std::chrono::milliseconds(150);
-                        const bool still = !restFrame.empty() &&
-                                           frame.width == restFrame.width && frame.height == restFrame.height &&
+                        const bool still = sameFrameGeom(restFrame, frame) &&
                                            PieceRecognizer::maxSquareDiff(restFrame, frame, view) < 2.0;
                         // Repeated while the board rests, so that one failed check can never leave a wrong piece for good
                         checkPieces = still && (!restChecked || loopStart >= recheckAt);
                         if (checkPieces) recheckAt = loopStart + std::chrono::milliseconds(1000);
                         restChecked = still;
                         if (!still) restFrame = frame;
+                    }
+                    // The page can scroll or zoom under a locked board. Fit the squares again before anything is read, so
+                    // that neither the position nor the calibration ever comes from pieces cut out off their squares.
+                    bool realigned = false;
+                    if ((checkPieces || shouldRecognize || (forceManualReanalyze && !lbuttonDown)) &&
+                        detector.realign(frame, view)) {
+                        realigned = true;
+                        lockedRect.x = view.x + frame.originX;
+                        lockedRect.y = view.y + frame.originY;
+                        lockedRect.size = view.size;
+                        lockedRect.confidence = view.confidence;
+                        prevFrame = FrameBGRA{};
+                        lastSettledFrame = FrameBGRA{};
+                        restFrame = FrameBGRA{};
+                        restChecked = false;
+                        loggedMismatch.clear();
+                        eventMsg = "Tahta yeniden hizalandi";
                     }
                     if (checkPieces) {
                         BoardState fixed = boardState;
@@ -3035,7 +3134,7 @@ int main(int argc, char** argv) {
                                 boardState = fixed;
                                 lastValidation = val;
                                 std::memcpy(previewBoard, boardState.board, sizeof(previewBoard));
-                                lastSettledFrame = frame;
+                                if (!realigned) lastSettledFrame = frame;
                                 eventMsg = "Yanlış okunan taş düzeltildi";
                                 if (liveGame.plies.empty()) initLiveGameFromState(liveGame, boardState, localCfg.flipped);
                                 lastAnalyzedFen = boardState.toFen();
@@ -3066,7 +3165,7 @@ int main(int argc, char** argv) {
                         bool fenChanged = false;
                         bool handledByHybrid = false;
 
-                        if (hasBoardState && recognizer.isCalibrated() && !lastSettledFrame.empty()) {
+                        if (hasBoardState && recognizer.isCalibrated() && sameFrameGeom(lastSettledFrame, frame)) {
                             bool occ[8][8]{};
                             std::vector<std::pair<int, int>> changed;
                             recognizer.detectOccupancyAndChanges(lastSettledFrame, frame, view, flipped, occ, changed);

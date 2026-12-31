@@ -354,7 +354,7 @@ bool ScreenCapture::captureWindow(FrameBGRA& outFrame, const CaptureRegion& r) {
     RECT wr{};
     for (HWND h = GetTopWindow(nullptr); h; h = GetWindow(h, GW_HWNDNEXT)) {
         if (!IsWindowVisible(h) || IsIconic(h) || !GetWindowRect(h, &wr)) continue;
-        constexpr int kSlack = 8; // The region has a small margin; the board may touch the window's edge
+        constexpr int kSlack = 24; // Matches boardRegion's margin so a board touching the window edge still fits
         if (wr.left > r.x + kSlack || wr.top > r.y + kSlack ||
             wr.right < r.x + r.w - kSlack || wr.bottom < r.y + r.h - kSlack) continue;
         DWORD pid = 0;

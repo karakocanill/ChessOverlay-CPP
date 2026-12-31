@@ -82,6 +82,26 @@ inline float rgbDist(const RGBf& a, const RGBf& b) {
     return std::sqrt(dr * dr + dg * dg + db * db);
 }
 
+RGBf sampleSquareBg(const FrameBGRA& frame, float x0, float y0, float sq) {
+    // 9 perimeter points: at most 2 can hit corner coordinate labels, so the median is always the square color
+    static constexpr float kPts[9][2] = {
+        {0.08f, 0.08f}, {0.92f, 0.08f}, {0.08f, 0.92f}, {0.92f, 0.92f},
+        {0.06f, 0.68f}, {0.94f, 0.68f}, {0.24f, 0.06f}, {0.76f, 0.06f},
+        {0.50f, 0.95f}
+    };
+    float rs[9], gs[9], bs[9];
+    for (int i = 0; i < 9; ++i) {
+        const RGBf c = sampleBilinearRGB(frame, x0 + sq * kPts[i][0], y0 + sq * kPts[i][1]);
+        rs[i] = c.r;
+        gs[i] = c.g;
+        bs[i] = c.b;
+    }
+    std::nth_element(rs, rs + 4, rs + 9);
+    std::nth_element(gs, gs + 4, gs + 9);
+    std::nth_element(bs, bs + 4, bs + 9);
+    return {rs[4], gs[4], bs[4]};
+}
+
 void normalizeZeroMeanUnitNorm(std::array<float, PieceRecognizer::kPatchPixels>& arr) {
     double sum = 0.0;
     for (float v : arr) sum += v;
@@ -263,19 +283,7 @@ PieceRecognizer::SquarePatch PieceRecognizer::extractSquare(
     float x0 = rect.x + sc * sq;
     float y0 = rect.y + sr * sq;
 
-    RGBf corners[4] = {
-        sampleBilinearRGB(frame, x0 + sq * 0.08f, y0 + sq * 0.08f),
-        sampleBilinearRGB(frame, x0 + sq * 0.92f, y0 + sq * 0.08f),
-        sampleBilinearRGB(frame, x0 + sq * 0.08f, y0 + sq * 0.92f),
-        sampleBilinearRGB(frame, x0 + sq * 0.92f, y0 + sq * 0.92f)
-    };
-    float rs[4] = {corners[0].r, corners[1].r, corners[2].r, corners[3].r};
-    float gs[4] = {corners[0].g, corners[1].g, corners[2].g, corners[3].g};
-    float bs[4] = {corners[0].b, corners[1].b, corners[2].b, corners[3].b};
-    std::sort(rs, rs + 4);
-    std::sort(gs, gs + 4);
-    std::sort(bs, bs + 4);
-    RGBf bg{(rs[1] + rs[2]) * 0.5f, (gs[1] + gs[2]) * 0.5f, (bs[1] + bs[2]) * 0.5f};
+    RGBf bg = sampleSquareBg(frame, x0, y0, sq);
 
     std::array<float, kPatchPixels> rawDist{};
     std::array<float, kPatchPixels> rawLum{};
@@ -1057,19 +1065,7 @@ char PieceRecognizer::detectSideToMoveFromHighlight(const FrameBGRA& frame, cons
         for (int sc = 0; sc < 8; ++sc) {
             float x0 = rect.x + sc * sq;
             float y0 = rect.y + sr * sq;
-            RGBf corners[4] = {
-                sampleBilinearRGB(frame, x0 + sq * 0.08f, y0 + sq * 0.08f),
-                sampleBilinearRGB(frame, x0 + sq * 0.92f, y0 + sq * 0.08f),
-                sampleBilinearRGB(frame, x0 + sq * 0.08f, y0 + sq * 0.92f),
-                sampleBilinearRGB(frame, x0 + sq * 0.92f, y0 + sq * 0.92f)
-            };
-            float rs[4] = {corners[0].r, corners[1].r, corners[2].r, corners[3].r};
-            float gs[4] = {corners[0].g, corners[1].g, corners[2].g, corners[3].g};
-            float bs[4] = {corners[0].b, corners[1].b, corners[2].b, corners[3].b};
-            std::sort(rs, rs + 4);
-            std::sort(gs, gs + 4);
-            std::sort(bs, bs + 4);
-            RGBf bg{(rs[1] + rs[2]) * 0.5f, (gs[1] + gs[2]) * 0.5f, (bs[1] + bs[2]) * 0.5f};
+            RGBf bg = sampleSquareBg(frame, x0, y0, sq);
             bgs[sr * 8 + sc] = bg;
             if (((sr + sc) & 1) == 0) {
                 lR.push_back(bg.r); lG.push_back(bg.g); lB.push_back(bg.b);

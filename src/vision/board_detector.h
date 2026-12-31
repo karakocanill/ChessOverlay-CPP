@@ -18,6 +18,10 @@ public:
     // Snaps a rough manual selection rect onto the nearest 8x8 checkerboard grid (±32 px).
     BoardRect snapToGrid(const FrameBGRA& frame, const BoardRect& roughRect) const;
 
+    // Refits a nearly right board rectangle to the exact grid.
+    // Returns true only when confident and rect changed by at least 1 px.
+    bool realign(const FrameBGRA& frame, BoardRect& rect) const;
+
     // Verifies whether a locked 8x8 checkerboard is still visibly rendered at rect (not hidden/navigated away).
     static bool isBoardPresent(const FrameBGRA& frame, const BoardRect& rect);
 };
